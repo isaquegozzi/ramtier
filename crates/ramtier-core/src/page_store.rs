@@ -1,7 +1,11 @@
-//! `#![no_std]` + `alloc` 4 KiB tiered compressed page store and LZ4-block codec.
+//! `#![no_std]` + `alloc` 4-tier compressed 4 KiB page store (`TieredPageStore`).
 //!
-//! Uses `alloc::collections::BTreeMap` (requiring zero OS hash randomness) and `#![forbid(unsafe_code)]`,
-//! making it directly portable to Redox OS schemes, FreeBSD Rust prototypes, and embedded targets.
+//! Tiers implemented natively inside `ramtier-core`:
+//! - **SameByte**: 1-byte zero/uniform page fast path
+//! - **Tier 1 (`Compressed`)**: fast LZ4-format raw 4 KiB block compression
+//! - **Tier 2 (`CompressedDense`)**: background idle recompression (`LZ4 + Canonical Huffman`)
+//! - **Tier 3 (`evict_to_budget`)**: incompressible-first then LRU eviction returning compressed
+//!   entries ready for zero-decompress backing storage writeback (`compressed_writeback`).
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -10,14 +14,17 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::entropy::{PageClass, fast_classify_page};
+use crate::huffman::{huffman_compress, huffman_decompress};
 
 pub const STORE_PAGE_SIZE: usize = 4096;
 const MAX_COMPRESSED_ACCEPT: usize = 3200;
+const MIN_RECOMP_SAVINGS_BYTES: usize = 32;
 
 #[derive(Debug, Clone)]
 pub enum StoredPage {
     SameByte(u8),
     Compressed(Box<[u8]>),
+    CompressedDense(Box<[u8]>),
     BypassRaw(Box<[u8]>),
 }
 
@@ -25,9 +32,19 @@ impl StoredPage {
     pub fn stored_bytes(&self) -> usize {
         match self {
             Self::SameByte(_) => 1,
-            Self::Compressed(b) | Self::BypassRaw(b) => b.len(),
+            Self::Compressed(b) | Self::CompressedDense(b) | Self::BypassRaw(b) => b.len(),
         }
     }
+
+    pub fn is_incompressible(&self) -> bool {
+        matches!(self, Self::BypassRaw(_))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SlotEntry {
+    page: StoredPage,
+    last_access_tick: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -35,8 +52,10 @@ pub struct PageStoreStats {
     pub pages_total: usize,
     pub same_pages: usize,
     pub compressed_pages: usize,
+    pub dense_recompressed_pages: usize,
     pub bypass_prefilter_pages: usize,
     pub bypass_low_gain_pages: usize,
+    pub evicted_pages: usize,
     pub raw_bytes: usize,
     pub stored_bytes: usize,
 }
@@ -52,7 +71,8 @@ impl PageStoreStats {
 
 #[derive(Debug, Default)]
 pub struct TieredPageStore {
-    slots: BTreeMap<u64, StoredPage>,
+    slots: BTreeMap<u64, SlotEntry>,
+    access_clock: u64,
     pub stats: PageStoreStats,
     pub use_prefilter: bool,
 }
@@ -61,13 +81,20 @@ impl TieredPageStore {
     pub fn new(use_prefilter: bool) -> Self {
         Self {
             slots: BTreeMap::new(),
+            access_clock: 0,
             stats: PageStoreStats::default(),
             use_prefilter,
         }
     }
 
+    pub fn current_tick(&self) -> u64 {
+        self.access_clock
+    }
+
     pub fn store_page(&mut self, page_id: u64, page: &[u8]) {
         debug_assert_eq!(page.len(), STORE_PAGE_SIZE);
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let tick = self.access_clock;
 
         let entry = if self.use_prefilter {
             match fast_classify_page(page).class {
@@ -89,9 +116,18 @@ impl TieredPageStore {
         };
 
         let new_stored = entry.stored_bytes();
-        if let Some(prev) = self.slots.insert(page_id, entry) {
-            self.stats.stored_bytes =
-                self.stats.stored_bytes.saturating_sub(prev.stored_bytes()) + new_stored;
+        if let Some(prev) = self.slots.insert(
+            page_id,
+            SlotEntry {
+                page: entry,
+                last_access_tick: tick,
+            },
+        ) {
+            self.stats.stored_bytes = self
+                .stats
+                .stored_bytes
+                .saturating_sub(prev.page.stored_bytes())
+                + new_stored;
         } else {
             self.stats.pages_total += 1;
             self.stats.raw_bytes += STORE_PAGE_SIZE;
@@ -99,36 +135,95 @@ impl TieredPageStore {
         }
     }
 
-    pub fn load_page(&self, page_id: u64, out: &mut [u8]) -> Result<(), String> {
+    pub fn load_page(&mut self, page_id: u64, out: &mut [u8]) -> Result<(), String> {
         if out.len() != STORE_PAGE_SIZE {
             return Err("output buffer must be 4096 bytes".to_string());
         }
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let tick = self.access_clock;
         let slot = self
             .slots
-            .get(&page_id)
+            .get_mut(&page_id)
             .ok_or_else(|| format!("page {page_id} not found"))?;
-        match slot {
-            StoredPage::SameByte(b) => {
-                out.fill(*b);
-                Ok(())
-            }
-            StoredPage::BypassRaw(raw) => {
-                out.copy_from_slice(raw);
-                Ok(())
-            }
-            StoredPage::Compressed(comp) => lz_decompress_block(comp, out),
-        }
+        slot.last_access_tick = tick;
+        decode_stored_page(&slot.page, out)
     }
 
     pub fn remove_page(&mut self, page_id: u64) -> bool {
         if let Some(prev) = self.slots.remove(&page_id) {
             self.stats.pages_total = self.stats.pages_total.saturating_sub(1);
             self.stats.raw_bytes = self.stats.raw_bytes.saturating_sub(STORE_PAGE_SIZE);
-            self.stats.stored_bytes = self.stats.stored_bytes.saturating_sub(prev.stored_bytes());
+            self.stats.stored_bytes = self
+                .stats
+                .stored_bytes
+                .saturating_sub(prev.page.stored_bytes());
             true
         } else {
             false
         }
+    }
+
+    /// Tier-2 background idle recompression: upgrades Tier-1 LZ4 pages older than `min_age_ticks`
+    /// into denser `LZ4 + Canonical Huffman` (`CompressedDense`) when it saves >= 32 bytes.
+    /// Returns `(pages_recompressed, bytes_saved)`.
+    pub fn recompress_cold_pages(&mut self, min_age_ticks: u64) -> (usize, usize) {
+        let now = self.access_clock;
+        let mut upgraded = 0usize;
+        let mut bytes_saved = 0usize;
+
+        for slot in self.slots.values_mut() {
+            if now.saturating_sub(slot.last_access_tick) < min_age_ticks {
+                continue;
+            }
+            if let StoredPage::Compressed(ref lz4_bytes) = slot.page {
+                let dense = huffman_compress(lz4_bytes);
+                if dense.len() + MIN_RECOMP_SAVINGS_BYTES <= lz4_bytes.len() {
+                    let saved = lz4_bytes.len() - dense.len();
+                    slot.page = StoredPage::CompressedDense(dense.into_boxed_slice());
+                    self.stats.stored_bytes = self.stats.stored_bytes.saturating_sub(saved);
+                    self.stats.dense_recompressed_pages += 1;
+                    upgraded += 1;
+                    bytes_saved += saved;
+                }
+            }
+        }
+
+        (upgraded, bytes_saved)
+    }
+
+    /// Tier-3 budget enforcement: evicts incompressible `BypassRaw` pages first (oldest LRU),
+    /// then oldest cold compressed pages, until `stored_bytes <= max_stored_bytes`.
+    /// Returns evicted `(page_id, StoredPage)` pairs ready for compressed backing-store writeback.
+    pub fn evict_to_budget(&mut self, max_stored_bytes: usize) -> Vec<(u64, StoredPage)> {
+        if self.stats.stored_bytes <= max_stored_bytes {
+            return Vec::new();
+        }
+
+        let mut order: Vec<(bool, u64, u64)> = self
+            .slots
+            .iter()
+            .map(|(&id, s)| (!s.page.is_incompressible(), s.last_access_tick, id))
+            .collect();
+        // `false` (incompressible) sorts before `true` (compressible), then oldest tick first.
+        order.sort_unstable();
+
+        let mut evicted = Vec::new();
+        for (_, _, id) in order {
+            if self.stats.stored_bytes <= max_stored_bytes {
+                break;
+            }
+            if let Some(slot) = self.slots.remove(&id) {
+                self.stats.pages_total = self.stats.pages_total.saturating_sub(1);
+                self.stats.raw_bytes = self.stats.raw_bytes.saturating_sub(STORE_PAGE_SIZE);
+                self.stats.stored_bytes = self
+                    .stats
+                    .stored_bytes
+                    .saturating_sub(slot.page.stored_bytes());
+                self.stats.evicted_pages += 1;
+                evicted.push((id, slot.page));
+            }
+        }
+        evicted
     }
 
     fn compress_or_bypass(&mut self, page: &[u8]) -> StoredPage {
@@ -139,6 +234,24 @@ impl TieredPageStore {
         } else {
             self.stats.bypass_low_gain_pages += 1;
             StoredPage::BypassRaw(page.to_vec().into_boxed_slice())
+        }
+    }
+}
+
+pub fn decode_stored_page(slot: &StoredPage, out: &mut [u8]) -> Result<(), String> {
+    match slot {
+        StoredPage::SameByte(b) => {
+            out.fill(*b);
+            Ok(())
+        }
+        StoredPage::BypassRaw(raw) => {
+            out.copy_from_slice(raw);
+            Ok(())
+        }
+        StoredPage::Compressed(comp) => lz_decompress_block(comp, out),
+        StoredPage::CompressedDense(dense) => {
+            let lz4_bytes = huffman_decompress(dense)?;
+            lz_decompress_block(&lz4_bytes, out)
         }
     }
 }
@@ -308,17 +421,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrips_and_evicts_pages_bit_exact() {
+    fn roundtrips_tier1_tier2_recompress_and_incompressible_first_eviction() {
         let mut store = TieredPageStore::new(true);
 
         let zero = [0u8; STORE_PAGE_SIZE];
-        let mut text = [0u8; STORE_PAGE_SIZE];
-        let pat = b"{\"workspace\":1,\"window\":\"chromium\",\"tier\":\"compressed\"}\n";
-        for (i, b) in text.iter_mut().enumerate() {
-            *b = pat[i % pat.len()];
-        }
-        let mut rand_page = [0u8; STORE_PAGE_SIZE];
+        let mut browser = [0u8; STORE_PAGE_SIZE];
+        let words: [&[u8]; 4] = [
+            b"{\"class\":\"flex-col\",\"node\":\"div\",\"id\":\"",
+            b"\",\"style\":\"padding:8px;color:#cdd6f4\",\"tab\":",
+            b",\"href\":\"https://github.com/omacom/omarchy\",\"k\":\"",
+            b"\"},{\"children\":[null],\"state\":\"idle\",\"h\":\"",
+        ];
+        let mut pos = 0;
         let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let mut w_i = 0;
+        while pos < STORE_PAGE_SIZE {
+            let w = words[w_i & 3];
+            w_i += 1;
+            let take = w.len().min(STORE_PAGE_SIZE - pos);
+            browser[pos..pos + take].copy_from_slice(&w[..take]);
+            pos += take;
+            if pos + 8 <= STORE_PAGE_SIZE {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                for b in x.to_le_bytes() {
+                    if pos < STORE_PAGE_SIZE {
+                        browser[pos] = b'a' + (b % 16);
+                        pos += 1;
+                    }
+                }
+            }
+        }
+
+        let mut rand_page = [0u8; STORE_PAGE_SIZE];
         for chunk in rand_page.as_chunks_mut::<8>().0 {
             x ^= x << 13;
             x ^= x >> 7;
@@ -327,23 +463,31 @@ mod tests {
         }
 
         store.store_page(1, &zero);
-        store.store_page(2, &text);
+        store.store_page(2, &browser);
         store.store_page(3, &rand_page);
+        let bytes_before_recomp = store.stats.stored_bytes;
 
-        assert_eq!(store.stats.same_pages, 1);
-        assert_eq!(store.stats.compressed_pages, 1);
-        assert_eq!(store.stats.bypass_prefilter_pages, 1);
+        let (upgraded, saved) = store.recompress_cold_pages(0);
+        assert_eq!(upgraded, 1);
+        assert!(
+            saved > 100,
+            "expected meaningful tier2 savings, got {saved}"
+        );
+        assert!(store.stats.stored_bytes < bytes_before_recomp);
 
         let mut out = [0u8; STORE_PAGE_SIZE];
         store.load_page(1, &mut out).unwrap();
         assert_eq!(out, zero);
         store.load_page(2, &mut out).unwrap();
-        assert_eq!(out, text);
+        assert_eq!(out, browser);
         store.load_page(3, &mut out).unwrap();
         assert_eq!(out, rand_page);
 
-        assert!(store.remove_page(2));
-        assert_eq!(store.stats.pages_total, 2);
-        assert!(store.load_page(2, &mut out).is_err());
+        // Evicting down to 2500 bytes MUST evict incompressible page 3 first, keeping page 1 & 2!
+        let evicted = store.evict_to_budget(2500);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, 3);
+        assert!(store.load_page(2, &mut out).is_ok());
+        assert_eq!(out, browser);
     }
 }

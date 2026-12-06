@@ -697,20 +697,15 @@ pub fn print_prefilter_bench(r: &PrefilterBenchResult, as_markdown: bool, no_hea
     }
 }
 
-pub fn print_page_store_bench(
-    raw: &PageStoreBenchResult,
-    pre: &PageStoreBenchResult,
-    as_markdown: bool,
-    no_header: bool,
-) {
+pub fn print_page_store_bench(rows: &[PageStoreBenchResult], as_markdown: bool, no_header: bool) {
     if as_markdown {
         if !no_header {
             println!(
-                "| Profile | Mode | Pages (4K) | Ratio | Store (MiB/s) | Load (MiB/s) | Compr | PreFilter Bypass | Bit-Exact |"
+                "| Profile | Mode | Pages (4K) | Ratio | Store (MiB/s) | Load (MiB/s) | Tier-2 Dense | PreFilter Bypass | Bit-Exact |"
             );
             println!("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
         }
-        for r in [raw, pre] {
+        for r in rows {
             println!(
                 "| `{}` | `{}` | {} | **{:.2}:1** | {:.1} | {:.1} | {} | {} | {} |",
                 r.profile.as_str(),
@@ -719,15 +714,15 @@ pub fn print_page_store_bench(
                 r.effective_ratio,
                 r.store_mib_s,
                 r.load_mib_s,
-                r.compressed_pages,
+                r.dense_recompressed_pages,
                 r.bypass_prefilter_pages,
                 if r.verified_bit_exact { "yes" } else { "NO" }
             );
         }
     } else {
-        for r in [raw, pre] {
+        for r in rows {
             println!(
-                "  {:<8} {:<18} pages={} ratio={:.2}:1 | store={:>6.1} MiB/s | load={:>7.1} MiB/s | comp={} prefilter_skip={} low_gain={} bit_exact={}",
+                "  {:<8} {:<20} pages={} ratio={:.2}:1 | store={:>6.1} MiB/s | load={:>7.1} MiB/s | comp={} dense={} prefilter_skip={} low_gain={} bit_exact={}",
                 r.profile.as_str(),
                 r.mode,
                 r.pages,
@@ -735,6 +730,7 @@ pub fn print_page_store_bench(
                 r.store_mib_s,
                 r.load_mib_s,
                 r.compressed_pages,
+                r.dense_recompressed_pages,
                 r.bypass_prefilter_pages,
                 r.bypass_low_gain_pages,
                 r.verified_bit_exact

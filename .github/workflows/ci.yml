@@ -22,5 +22,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit tests (workspace)
         run: cargo test --workspace --all-targets
-      - name: Release build
-        run: cargo build --release && ls -lh target/release/ramtier
+      - name: Build release binary & C FFI staticlib
+        run: cargo build --workspace --release && ls -lh target/release/ramtier target/release/libramtier_ffi.a
+      - name: Compile and run C FFI smoke test
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror \
+            -Icrates/ramtier-ffi/include \
+            crates/ramtier-ffi/tests/smoke.c \
+            target/release/libramtier_ffi.a \
+            -lpthread -ldl -lm \
+            -o /tmp/ramtier-ffi-smoke
+          /tmp/ramtier-ffi-smoke

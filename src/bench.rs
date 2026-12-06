@@ -925,17 +925,22 @@ pub struct PageStoreBenchResult {
     pub store_mib_s: f64,
     pub load_mib_s: f64,
     pub compressed_pages: usize,
+    pub dense_recompressed_pages: usize,
     pub bypass_prefilter_pages: usize,
     pub bypass_low_gain_pages: usize,
     pub verified_bit_exact: bool,
 }
 
-/// Benchmark the portable pure-Rust TieredPageStore (without vs. with 300ns entropy pre-filter)
-/// with full bit-exact round-trip verification of every 4 KiB page.
+/// Benchmark the portable pure-Rust `#![no_std]` TieredPageStore across 3 stages:
+/// 1) Tier-1 LZ4 raw (no pre-filter)
+/// 2) Tier-1 LZ4 + 300ns entropy pre-filter
+/// 3) Tier-2 idle recompression (`LZ4 -> LZ4 + Canonical Huffman`)
+///
+/// Verifies 100% bit-exact round-trip decompression of every 4 KiB page.
 pub fn run_page_store_benchmark(
     profile: BenchProfile,
     size_mb: usize,
-) -> Result<(PageStoreBenchResult, PageStoreBenchResult), String> {
+) -> Result<Vec<PageStoreBenchResult>, String> {
     let total_bytes = size_mb.clamp(4, 64) * MIB;
     let num_pages = total_bytes / STORE_PAGE_SIZE;
     let mut buffer = vec![0u8; total_bytes];
@@ -950,9 +955,10 @@ pub fn run_page_store_benchmark(
         );
     }
 
-    let raw_mode = eval_page_store(&buffer, num_pages, profile, false)?;
-    let pre_mode = eval_page_store(&buffer, num_pages, profile, true)?;
-    Ok((raw_mode, pre_mode))
+    let tier1_raw = eval_page_store(&buffer, num_pages, profile, false, false)?;
+    let tier1_pre = eval_page_store(&buffer, num_pages, profile, true, false)?;
+    let tier2_dense = eval_page_store(&buffer, num_pages, profile, true, true)?;
+    Ok(vec![tier1_raw, tier1_pre, tier2_dense])
 }
 
 fn eval_page_store(
@@ -960,12 +966,16 @@ fn eval_page_store(
     num_pages: usize,
     profile: BenchProfile,
     use_prefilter: bool,
+    run_tier2_recomp: bool,
 ) -> Result<PageStoreBenchResult, String> {
     let mut store = TieredPageStore::new(use_prefilter);
     let t_store = Instant::now();
     for page_idx in 0..num_pages {
         let start = page_idx * STORE_PAGE_SIZE;
         store.store_page(page_idx as u64, &buffer[start..start + STORE_PAGE_SIZE]);
+    }
+    if run_tier2_recomp {
+        let _ = store.recompress_cold_pages(0);
     }
     let store_secs = t_store.elapsed().as_secs_f64().max(1e-9);
 
@@ -983,18 +993,23 @@ fn eval_page_store(
     let load_secs = t_load.elapsed().as_secs_f64().max(1e-9);
     let mib = (num_pages * STORE_PAGE_SIZE) as f64 / MIB as f64;
 
+    let mode = if run_tier2_recomp {
+        "tier2-lz4+huffman"
+    } else if use_prefilter {
+        "tier1-lz4+prefilter"
+    } else {
+        "tier1-lz4-raw"
+    };
+
     Ok(PageStoreBenchResult {
         profile,
-        mode: if use_prefilter {
-            "lz4-pure+prefilter".to_string()
-        } else {
-            "lz4-pure-raw".to_string()
-        },
+        mode: mode.to_string(),
         pages: num_pages,
         effective_ratio: store.stats.effective_ratio(),
         store_mib_s: mib / store_secs,
         load_mib_s: mib / load_secs,
         compressed_pages: store.stats.compressed_pages,
+        dense_recompressed_pages: store.stats.dense_recompressed_pages,
         bypass_prefilter_pages: store.stats.bypass_prefilter_pages,
         bypass_low_gain_pages: store.stats.bypass_low_gain_pages,
         verified_bit_exact: verified,

@@ -36,6 +36,7 @@ BarWidget {
   property int learnedQuarantined: 0
   property string kernelName: ""
   property var findingsList: []
+  property var ramHistory: []
 
   readonly property string ramtierBin: Quickshell.env("HOME") + "/.local/bin/ramtier"
 
@@ -100,6 +101,9 @@ BarWidget {
       }
     }
     root.findingsList = nextFindings
+    var nextHist = root.ramHistory.slice(-19)
+    nextHist.push(Math.max(2, Math.min(100, root.ramUsedPct)))
+    root.ramHistory = nextHist
     root.ready = true
     root.restartCount = 0
   }
@@ -288,6 +292,41 @@ BarWidget {
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         opacity: 0.8
+      }
+
+      Text {
+        width: parent.width
+        visible: root.ramHistory.length > 1
+        textFormat: Text.PlainText
+        text: strings.t("historyLabel")
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        opacity: 0.7
+      }
+
+      Row {
+        width: parent.width
+        height: Style.space(26)
+        visible: root.ramHistory.length > 1
+        spacing: 2
+
+        Repeater {
+          model: root.ramHistory
+          Item {
+            width: Math.max(4, Math.floor((contentColumn.width - 40) / 20))
+            height: parent.height
+
+            Rectangle {
+              anchors.bottom: parent.bottom
+              width: parent.width
+              height: Math.max(2, Math.round(parent.height * (modelData / 100.0)))
+              radius: 2
+              color: modelData >= 85 ? Commons.Color.urgent : Commons.Color.accent
+              opacity: 0.85
+            }
+          }
+        }
       }
 
       Rectangle {

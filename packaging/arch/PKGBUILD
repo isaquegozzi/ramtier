@@ -1,6 +1,6 @@
 # Maintainer: Isaque Gozzi <isaque.gozzi@gmail.com>
 pkgname=ramtier
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Proactive tiered RAM compression, closed-loop cgroup v2 reclaim, and desktop memory benchmark toolkit'
 arch=('x86_64' 'aarch64')

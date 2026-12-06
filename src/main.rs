@@ -5,8 +5,10 @@ mod json;
 mod model;
 mod platform;
 mod policy;
+mod report;
 
 use std::env;
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process;
@@ -34,6 +36,7 @@ use policy::{
     AdaptiveScopeLearner, PolicyConfig, PolicyState, audit_system, generate_profile_text,
     plan_actions,
 };
+use report::render_html_report;
 
 fn main() {
     if let Err(err) = run() {
@@ -117,6 +120,25 @@ fn run() -> Result<(), String> {
                 .ok_or("usage: ramtier completions bash|zsh|fish")?;
             print_completions(shell)
         }
+        "report" => {
+            let platform = LinuxPlatform::new();
+            let mut out_path = PathBuf::from("ramtier-report.html");
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--out" {
+                    i += 1;
+                    let val = args.get(i).ok_or("--out requires file path")?;
+                    out_path = PathBuf::from(val);
+                }
+                i += 1;
+            }
+            let snap = platform.snapshot()?;
+            let findings = audit_system(&snap);
+            let html = render_html_report(&snap, &findings);
+            fs::write(&out_path, html).map_err(|e| format!("{}: {e}", out_path.display()))?;
+            println!("Wrote interactive HTML report -> {}", out_path.display());
+            Ok(())
+        }
         "plan" => {
             let platform = LinuxPlatform::new();
             let (cfg, dry_run, _) = parse_policy_flags(&args[1..])?;
@@ -144,7 +166,7 @@ fn run() -> Result<(), String> {
                 ..Default::default()
             };
             eprintln!(
-                "ramtier v0.5.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
+                "ramtier v0.6.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
                 if dry_run { "dry-run" } else { "apply" },
                 cfg.user_only,
                 interval_secs,
@@ -461,8 +483,8 @@ fn run() -> Result<(), String> {
                 }
                 i += 1;
             }
-            let (raw, pre) = run_page_store_benchmark(profile, size_mb)?;
-            print_page_store_bench(&raw, &pre, as_markdown, no_header);
+            let rows = run_page_store_benchmark(profile, size_mb)?;
+            print_page_store_bench(&rows, as_markdown, no_header);
             Ok(())
         }
         "_hold-mem" => {
@@ -566,11 +588,14 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.5.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v0.6.0 — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]
       Inspect RAM, ZRAM, Zswap, MGLRU, DAMON, PSI, compositor focus (Hyprland/Sway/i3/Niri), and cgroup v2 scopes.
+
+  ramtier report [--out FILE]
+      Generate a self-contained dark-mode HTML dashboard with live audit + SVG benchmark charts.
 
   ramtier stream [--interval SECS]
       Emit newline-delimited JSON snapshots for status bars / Quickshell plugins.

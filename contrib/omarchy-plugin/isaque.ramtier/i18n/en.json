@@ -9,6 +9,7 @@
   "psiLine": "PSI memory: some %1% · full %2%",
   "subsystemsLine": "MGLRU: %1 · DAMON: %2 · rootless scopes: %3",
   "learnerLine": "Compositor: %1 · learned: %2 high-yield / %3 quarantined",
+  "historyLabel": "RAM usage trend (last 60s)",
   "findingsHeader": "Audit findings (%1)",
   "findingsNone": "No architectural gaps detected",
   "yes": "on",

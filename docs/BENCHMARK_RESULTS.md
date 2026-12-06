@@ -136,9 +136,9 @@ ramtier bench-prefilter --profile ai      --size-mb 64 --markdown --no-header
 
 ---
 
-## Experiment 6: Portable Pure-Rust `TieredPageStore` (`ramtier bench-store`)
+## Experiment 6: Portable `#![no_std]` 3-Stage `TieredPageStore` (`ramtier bench-store`)
 
-**Method:** Benchmark `ramtier`'s zero-dependency, zero-`unsafe` LZ4-block 4 KiB page store (`src/page_store.rs` — executable prototype for **Redox OS `memcomp:`** and **FreeBSD**) without vs. with our 300 ns entropy pre-filter across `32 MiB` (`8,192` pages per profile), verifying **bit-exact round-trip decompression of every single page**.
+**Method:** Benchmark `ramtier-core`'s zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` 4 KiB page store (`crates/ramtier-core/`) across **3 stages**: Tier-1 raw LZ4, Tier-1 LZ4 + 300 ns entropy pre-filter, and **Tier-2 idle recompression (`LZ4 -> LZ4 + Canonical Huffman`)** across `32 MiB` (`8,192` pages per profile), verifying **bit-exact round-trip decompression of every single page**.
 
 ```bash
 ramtier bench-store --profile browser --size-mb 32 --markdown
@@ -146,17 +146,21 @@ ramtier bench-store --profile mixed   --size-mb 32 --markdown --no-header
 ramtier bench-store --profile ai      --size-mb 32 --markdown --no-header
 ```
 
-| Profile | Mode | Pages (4K) | Ratio | Store (MiB/s) | Load (MiB/s) | Compr | PreFilter Bypass | Bit-Exact |
+| Profile | Mode | Pages (4K) | Ratio | Store (MiB/s) | Load (MiB/s) | Tier-2 Dense | PreFilter Bypass | Bit-Exact |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `browser` | `lz4-pure-raw` | 8,192 | **1.81:1** | 280.3 | 1,270.2 | 8,192 | 0 | yes |
-| `browser` | `lz4-pure+prefilter` | 8,192 | **1.81:1** | **281.5** | 1,186.2 | 8,192 | 0 | yes |
-| `mixed` | `lz4-pure-raw` | 8,192 | **1.73:1** | 253.0 | 1,419.6 | 6,144 | 0 | yes |
-| `mixed` | **`lz4-pure+prefilter`** | 8,192 | **1.73:1** | **450.9 (+78.2%)** | **1,432.6** | 6,144 | **2,048** | yes |
-| `ai-local` | `lz4-pure-raw` | 8,192 | **1.00:1** | 156.6 | 7,312.1 | 0 | 0 | yes |
-| `ai-local` | **`lz4-pure+prefilter`** | 8,192 | **1.00:1** | **1,730.8 (11.1×)** | 6,699.2 | 0 | **8,192** | yes |
+| `browser` | `tier1-lz4-raw` | 8,192 | **1.81:1** | 332.1 | 1,433.1 | 0 | 0 | yes |
+| `browser` | `tier1-lz4+prefilter` | 8,192 | **1.81:1** | 317.1 | 1,439.8 | 0 | 0 | yes |
+| `browser` | **`tier2-lz4+huffman`** | 8,192 | **2.46:1 (-26.4% RAM)** | 29.9 | 72.3 | **8,192** | 0 | yes |
+| `mixed` | `tier1-lz4-raw` | 8,192 | **1.73:1** | 324.1 | 1,756.0 | 0 | 0 | yes |
+| `mixed` | `tier1-lz4+prefilter` | 8,192 | **1.73:1** | **503.3 (+55%)** | **1,776.9** | 0 | **2,048** | yes |
+| `mixed` | **`tier2-lz4+huffman`** | 8,192 | **2.05:1 (-15.6% RAM)** | 39.3 | 120.4 | **6,144** | **2,048** | yes |
+| `ai-local` | `tier1-lz4-raw` | 8,192 | **1.00:1** | 201.1 | 8,811.4 | 0 | 0 | yes |
+| `ai-local` | `tier1-lz4+prefilter` | 8,192 | **1.00:1** | **1,902.7 (9.5×)** | 7,816.6 | 0 | **8,192** | yes |
+| `ai-local` | `tier2-lz4+huffman` | 8,192 | **1.00:1** | **1,857.1 (9.2×)** | 8,045.5 | 0 | **8,192** | yes |
 
 ### Key Findings
-- Pure safe Rust LZ4-block matches C `lz4 -1` (`1.81:1`) and live Linux 7.3 kernel `lzo-rle` (`1.79:1` / `1.74:1`) while decompressing at **1.2–1.4 GiB/s**.
-- Integrating the 300 ns entropy pre-filter accelerates `mixed` writes by **+78.2%** and `ai-local` incompressible writes by **11.1×** with **0% ratio loss** and **100% bit-exact verification across 24,576 pages**.
+- Tier-1 pure safe Rust LZ4-block matches C `lz4 -1` (`1.81:1`) and live Linux 7.3 kernel `lzo-rle` (`1.79:1` / `1.74:1`) while decompressing at **1.4–1.8 GiB/s**.
+- Tier-2 background Canonical Huffman recompression shrinks every compressible page (`8,192/8,192` browser, `6,144/6,144` mixed), reclaiming an extra **-26.4% RAM on `browser`** (`1.81:1 → 2.46:1`) and **-15.6% on `mixed`** (`1.73:1 → 2.05:1`) with zero external crates and **100% bit-exact verification**.
+- Exposed to C99/FreeBSD/Linux projects via [`crates/ramtier-ffi`](../crates/ramtier-ffi/include/ramtier_core.h) (`smoke.c` verified under `cc -std=c99 -Wall -Wextra -Werror` in CI).
 
 

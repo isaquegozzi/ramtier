@@ -1,0 +1,12 @@
+[package]
+name = "ramtier-ffi"
+version = "0.6.0"
+edition = "2024"
+description = "C ABI bindings for ramtier-core (4 KiB entropy pre-filter and 4-tier compressed page store for FreeBSD / Linux C integration)"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+ramtier-core = { path = "../ramtier-core" }
