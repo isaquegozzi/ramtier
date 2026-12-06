@@ -9,7 +9,8 @@ use crate::model::{
     TierAction, VmStatCounters, VmTunables, ZramDeviceState, ZswapState,
 };
 use crate::platform::MemoryPlatform;
-use crate::platform::hyprland::{HyprlandFocusTracker, query_hyprland};
+use crate::platform::compositor::query_compositor;
+use crate::platform::hyprland::HyprlandFocusTracker;
 
 pub struct LinuxPlatform {
     tracker: Option<HyprlandFocusTracker>,
@@ -62,7 +63,10 @@ impl MemoryPlatform for LinuxPlatform {
         snap.damon_available = damon_avail;
         snap.damon_reclaim_enabled = damon_reclaim;
         snap.loadavg_1m = read_loadavg_1m();
-        snap.hyprland = query_hyprland();
+        if let Some(comp) = query_compositor() {
+            snap.compositor_name = Some(comp.name);
+            snap.hyprland = Some(comp.state);
+        }
         snap.scopes = read_app_scopes(snap.hyprland.as_ref(), self.tracker.as_ref(), euid);
 
         Ok(snap)
@@ -83,10 +87,7 @@ impl MemoryPlatform for LinuxPlatform {
             } => fs::write(cgroup_path.join("memory.reclaim"), format!("{bytes}\n")),
             TierAction::MarkZramIdle {
                 device, age_secs, ..
-            } => fs::write(
-                format!("/sys/block/{device}/idle"),
-                format!("{age_secs}\n"),
-            ),
+            } => fs::write(format!("/sys/block/{device}/idle"), format!("{age_secs}\n")),
             TierAction::RecompressZram { device, target, .. } => fs::write(
                 format!("/sys/block/{device}/recompress"),
                 format!("{target}\n"),
@@ -136,7 +137,9 @@ pub fn read_self_cgroup_memory() -> Option<(PathBuf, u64, u64)> {
 
 /// Read memory.current and memory.swap.current for a specific cgroup path.
 pub fn read_cgroup_usage(path: &Path) -> Option<(u64, u64)> {
-    let mem = read_trimmed(path.join("memory.current"))?.parse::<u64>().ok()?;
+    let mem = read_trimmed(path.join("memory.current"))?
+        .parse::<u64>()
+        .ok()?;
     let swap = read_trimmed(path.join("memory.swap.current"))
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
@@ -180,15 +183,14 @@ fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
 fn detect_page_size() -> u64 {
     if let Ok(smaps) = fs::read_to_string("/proc/self/smaps") {
         for line in smaps.lines() {
-            if let Some(rest) = line.strip_prefix("KernelPageSize:") {
-                if let Some(kb) = rest
+            if let Some(rest) = line.strip_prefix("KernelPageSize:")
+                && let Some(kb) = rest
                     .split_whitespace()
                     .next()
                     .and_then(|v| v.parse::<u64>().ok())
-                    && kb > 0
-                {
-                    return kb * 1024;
-                }
+                && kb > 0
+            {
+                return kb * 1024;
             }
         }
     }
@@ -528,10 +530,11 @@ fn read_app_scopes(
     if let Some(h) = hypr {
         for w in &h.windows {
             let visible = !w.hidden && h.active_workspace_ids.contains(&w.workspace_id);
-            pid_windows
-                .entry(w.pid)
-                .or_default()
-                .push((w.class.clone(), visible, w.focus_history_id));
+            pid_windows.entry(w.pid).or_default().push((
+                w.class.clone(),
+                visible,
+                w.focus_history_id,
+            ));
         }
     }
 
@@ -640,7 +643,7 @@ fn read_app_scopes(
         }
     }
 
-    scopes.sort_by(|a, b| b.memory_current.cmp(&a.memory_current));
+    scopes.sort_by_key(|a| std::cmp::Reverse(a.memory_current));
     scopes
 }
 

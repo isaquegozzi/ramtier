@@ -1,3 +1,4 @@
+pub mod compositor;
 pub mod freebsd;
 pub mod hyprland;
 pub mod linux;

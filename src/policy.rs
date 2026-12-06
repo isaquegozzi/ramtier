@@ -49,12 +49,163 @@ impl Default for PolicyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeYieldClass {
+    HighYield,
+    Unknown,
+    Moderate,
+    Incompressible,
+}
+
+impl ScopeYieldClass {
+    pub fn priority_rank(self) -> u8 {
+        match self {
+            Self::HighYield => 3,
+            Self::Unknown => 2,
+            Self::Moderate => 1,
+            Self::Incompressible => 0,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HighYield => "HIGH_YIELD",
+            Self::Unknown => "UNKNOWN",
+            Self::Moderate => "MODERATE",
+            Self::Incompressible => "INCOMPRESSIBLE",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopeYieldProfile {
+    pub ewma_ratio: f64,
+    pub observations: u32,
+    pub total_orig_bytes: u64,
+    pub total_mem_bytes: u64,
+    pub total_huge_pages: u64,
+    pub quarantined_until: Option<Instant>,
+    pub class: ScopeYieldClass,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReclaimFeedback {
+    pub scope_name: String,
+    pub delta_orig_bytes: u64,
+    pub delta_mem_bytes: u64,
+    pub delta_huge_pages: u64,
+    pub observed_ratio: f64,
+    pub class: ScopeYieldClass,
+    pub quarantined: bool,
+}
+
+/// Closed-loop per-scope compressibility learner.
+/// Probes unknown scopes with bounded slices, measures real kernel ZRAM mm_stat deltas,
+/// promotes high-yield scopes (browsers/IDEs), and automatically quarantines incompressible
+/// scopes (local AI models, encrypted stores, media caches) when ZRAM has no backing_dev.
+#[derive(Debug, Default)]
+pub struct AdaptiveScopeLearner {
+    pub profiles: HashMap<String, ScopeYieldProfile>,
+}
+
+impl AdaptiveScopeLearner {
+    pub fn class_of(&self, scope_name: &str) -> ScopeYieldClass {
+        self.profiles
+            .get(scope_name)
+            .map(|p| p.class)
+            .unwrap_or(ScopeYieldClass::Unknown)
+    }
+
+    pub fn is_quarantined(&self, scope_name: &str, now: Instant) -> bool {
+        self.profiles
+            .get(scope_name)
+            .and_then(|p| p.quarantined_until)
+            .map(|until| now < until)
+            .unwrap_or(false)
+    }
+
+    pub fn observe_reclaim(
+        &mut self,
+        scope_name: &str,
+        before: &SystemMemorySnapshot,
+        after: &SystemMemorySnapshot,
+        now: Instant,
+    ) -> Option<ReclaimFeedback> {
+        let bz = before.zram_devices.first()?;
+        let az = after.zram_devices.first()?;
+
+        let delta_orig = az.orig_data_size.saturating_sub(bz.orig_data_size);
+        let delta_mem = az.mem_used_total.saturating_sub(bz.mem_used_total);
+        let delta_huge = az.huge_pages.saturating_sub(bz.huge_pages);
+
+        if delta_orig < 4 * MIB {
+            return None;
+        }
+
+        let observed_ratio = if delta_mem > 0 {
+            delta_orig as f64 / delta_mem as f64
+        } else {
+            4.0
+        };
+        let huge_bytes = delta_huge.saturating_mul(after.page_size.max(4096));
+        let huge_frac = huge_bytes as f64 / delta_orig as f64;
+        let has_backing_dev = az.backing_dev.is_some();
+
+        let entry = self
+            .profiles
+            .entry(scope_name.to_string())
+            .or_insert_with(|| ScopeYieldProfile {
+                ewma_ratio: observed_ratio,
+                observations: 0,
+                total_orig_bytes: 0,
+                total_mem_bytes: 0,
+                total_huge_pages: 0,
+                quarantined_until: None,
+                class: ScopeYieldClass::Unknown,
+            });
+
+        entry.observations += 1;
+        entry.ewma_ratio = if entry.observations == 1 {
+            observed_ratio
+        } else {
+            0.6 * observed_ratio + 0.4 * entry.ewma_ratio
+        };
+        entry.total_orig_bytes += delta_orig;
+        entry.total_mem_bytes += delta_mem;
+        entry.total_huge_pages += delta_huge;
+
+        let mut quarantined = false;
+        if !has_backing_dev && (entry.ewma_ratio < 1.15 || huge_frac > 0.65) {
+            entry.class = ScopeYieldClass::Incompressible;
+            entry.quarantined_until = Some(now + Duration::from_secs(1800));
+            quarantined = true;
+        } else if entry.ewma_ratio >= 1.50 {
+            entry.class = ScopeYieldClass::HighYield;
+            entry.quarantined_until = None;
+        } else {
+            entry.class = ScopeYieldClass::Moderate;
+            entry.quarantined_until = None;
+        }
+
+        Some(ReclaimFeedback {
+            scope_name: scope_name.to_string(),
+            delta_orig_bytes: delta_orig,
+            delta_mem_bytes: delta_mem,
+            delta_huge_pages: delta_huge,
+            observed_ratio,
+            class: entry.class,
+            quarantined,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PolicyState {
     pub last_scope_reclaim: HashMap<String, Instant>,
     pub last_zram_recomp: HashMap<String, Instant>,
     pub last_zram_writeback: HashMap<String, Instant>,
     pub last_zram_compact: HashMap<String, Instant>,
+    pub learner: AdaptiveScopeLearner,
 }
 
 /// Inspect a system snapshot and report concrete architectural memory findings.
@@ -263,6 +414,9 @@ pub fn plan_actions(
                 {
                     return false;
                 }
+                if state.learner.is_quarantined(&s.name, now) {
+                    return false;
+                }
                 if let Some(last) = state.last_scope_reclaim.get(&s.name)
                     && now.duration_since(*last) < cfg.reclaim_cooldown
                 {
@@ -273,12 +427,15 @@ pub fn plan_actions(
             .collect();
 
         candidates.sort_by(|a, b| {
+            let yield_a = state.learner.class_of(&a.name).priority_rank();
+            let yield_b = state.learner.class_of(&b.name).priority_rank();
             let idle_a = a.idle_secs.unwrap_or(0);
             let idle_b = b.idle_secs.unwrap_or(0);
             let fa = a.min_focus_history_id.unwrap_or(i64::MAX);
             let fb = b.min_focus_history_id.unwrap_or(i64::MAX);
-            idle_b
-                .cmp(&idle_a)
+            yield_b
+                .cmp(&yield_a)
+                .then_with(|| idle_b.cmp(&idle_a))
                 .then_with(|| fb.cmp(&fa))
                 .then_with(|| b.inactive_anon_bytes.cmp(&a.inactive_anon_bytes))
                 .then_with(|| b.anon_bytes.cmp(&a.anon_bytes))
@@ -290,8 +447,15 @@ pub fn plan_actions(
             } else {
                 scope.anon_bytes
             };
+            let yield_class = state.learner.class_of(&scope.name);
+            let max_step = if yield_class == ScopeYieldClass::Unknown {
+                // Cheap 32 MiB probe on first encounter so incompressible apps are caught early.
+                cfg.max_reclaim_per_step_bytes.min(32 * MIB)
+            } else {
+                cfg.max_reclaim_per_step_bytes
+            };
             let target = ((basis as f64) * effective_fraction) as u64;
-            let bytes = target.clamp(8 * MIB, cfg.max_reclaim_per_step_bytes);
+            let bytes = target.clamp(8 * MIB, max_step);
 
             let label = if scope.window_classes.is_empty() {
                 scope.name.clone()
@@ -457,7 +621,11 @@ pub fn generate_profile_text(snap: &SystemMemorySnapshot, mode: &str) -> Result<
              # 2) Optional system daemon (root) for Tier 2/3 idle zstd recompression & zsmalloc compact:\n\
              #    ramtier daemon --apply --interval 15\n",
             snap.kernel_release,
-            if ram_gib <= 8 { "ram" } else { "min(ram / 2, 8192)" }
+            if ram_gib <= 8 {
+                "ram"
+            } else {
+                "min(ram / 2, 8192)"
+            }
         )),
         "zram-low-memory" => Ok(format!(
             "# Recommended Profile: Low-Memory 2-Stage ZRAM (Host: {ram_gib} GiB RAM)\n\
@@ -484,8 +652,7 @@ pub fn generate_profile_text(snap: &SystemMemorySnapshot, mode: &str) -> Result<
              w /sys/module/zswap/parameters/shrinker_enabled - - - - Y\n\n\
              # 3) Keep vm.swappiness tuned for desktop (e.g. 60 for general desktop, 10-20 for local-AI heavy hosts).\n"
         )),
-        "user-daemon" => Ok(
-            "# Rootless Tier 1 Proactive Reclaim (No root required!)\n\
+        "user-daemon" => Ok("# Rootless Tier 1 Proactive Reclaim (No root required!)\n\
              # Install user unit to ~/.config/systemd/user/ramtier.service and run:\n\
              #   systemctl --user enable --now ramtier.service\n\
              [Unit]\n\
@@ -500,8 +667,7 @@ pub fn generate_profile_text(snap: &SystemMemorySnapshot, mode: &str) -> Result<
              MemoryMax=24M\n\n\
              [Install]\n\
              WantedBy=graphical-session.target\n"
-                .to_string(),
-        ),
+            .to_string()),
         other => Err(format!(
             "unknown profile mode '{other}' (expected: auto, zram-2stage, zram-low-memory, zswap-disk, user-daemon)"
         )),
@@ -620,7 +786,11 @@ mod tests {
             a,
             TierAction::ReclaimCgroup { scope_name, .. } if scope_name.contains("app-recent-bg.scope")
         )));
-        assert!(actions.iter().any(|a| matches!(a, TierAction::CompactZram { .. })));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, TierAction::CompactZram { .. }))
+        );
 
         let actions2 = plan_actions(&snap, &cfg, &mut state, t0 + Duration::from_secs(10));
         assert!(actions2.is_empty());
@@ -636,9 +806,11 @@ mod tests {
         let mut state = PolicyState::default();
         let actions = plan_actions(&snap, &cfg, &mut state, Instant::now());
         assert!(!actions.is_empty());
-        assert!(actions
-            .iter()
-            .all(|a| matches!(a, TierAction::ReclaimCgroup { .. })));
+        assert!(
+            actions
+                .iter()
+                .all(|a| matches!(a, TierAction::ReclaimCgroup { .. }))
+        );
     }
 
     #[test]
@@ -649,5 +821,35 @@ mod tests {
         let mut state = PolicyState::default();
         let actions = plan_actions(&snap, &cfg, &mut state, Instant::now());
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn learner_quarantines_incompressible_and_promotes_high_yield_scopes() {
+        let before = sample_omarchy_snapshot();
+        let mut after_ai = before.clone();
+        // Simulate reclaiming 32 MiB of incompressible AI pages -> 32 MiB mem + 8192 huge pages
+        after_ai.zram_devices[0].orig_data_size += 32 * MIB;
+        after_ai.zram_devices[0].mem_used_total += 32 * MIB;
+        after_ai.zram_devices[0].huge_pages += 8192;
+
+        let mut learner = AdaptiveScopeLearner::default();
+        let t0 = Instant::now();
+        let fb_ai = learner
+            .observe_reclaim("app-ollama.scope", &before, &after_ai, t0)
+            .expect("feedback");
+        assert_eq!(fb_ai.class, ScopeYieldClass::Incompressible);
+        assert!(fb_ai.quarantined);
+        assert!(learner.is_quarantined("app-ollama.scope", t0 + Duration::from_secs(60)));
+
+        let mut after_browser = before.clone();
+        // Simulate reclaiming 32 MiB of browser pages -> 16 MiB mem + 0 huge pages (2.0:1)
+        after_browser.zram_devices[0].orig_data_size += 32 * MIB;
+        after_browser.zram_devices[0].mem_used_total += 16 * MIB;
+
+        let fb_br = learner
+            .observe_reclaim("app-browser.scope", &before, &after_browser, t0)
+            .expect("feedback");
+        assert_eq!(fb_br.class, ScopeYieldClass::HighYield);
+        assert!(!fb_br.quarantined);
     }
 }

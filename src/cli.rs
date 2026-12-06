@@ -1,4 +1,6 @@
-use crate::bench::{AlgoBenchRow, BenchResult, ReclaimBenchResult};
+use crate::bench::{
+    AdaptiveStrategyMetrics, AlgoBenchRow, BenchResult, PrefilterBenchResult, ReclaimBenchResult,
+};
 use crate::json::json_escape;
 use crate::model::{ActionOutcome, AuditFinding, SystemMemorySnapshot, TierAction};
 
@@ -58,7 +60,11 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
             .map(|m| format!("0x{m:04x}"))
             .unwrap_or_else(|| "off".to_string()),
         if snap.damon_available { "avail" } else { "no" },
-        if snap.damon_reclaim_enabled { "on" } else { "off" },
+        if snap.damon_reclaim_enabled {
+            "on"
+        } else {
+            "off"
+        },
         if !snap.zswap.present {
             "n/a"
         } else if snap.zswap.enabled {
@@ -73,7 +79,11 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
         },
         snap.zswap.max_pool_percent,
         snap.zswap.accept_threshold_percent,
-        if snap.zswap.shrinker_enabled { "Y" } else { "N" }
+        if snap.zswap.shrinker_enabled {
+            "Y"
+        } else {
+            "N"
+        }
     );
     println!(
         "VM Tunables : swappiness={} | page-cluster={} | watermark_scale={} | watermark_boost={} | vfs_cache_pressure={}",
@@ -139,7 +149,8 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
 
     if let Some(h) = &snap.hyprland {
         println!(
-            "\n-- Compositor (Hyprland IPC) --\n  active_window={} (pid={}) | tracked_windows={} | active_workspaces={:?}",
+            "\n-- Compositor ({} IPC) --\n  active_window={} (pid={}) | tracked_windows={} | active_workspaces={:?}",
+            snap.compositor_name.as_deref().unwrap_or("Wayland"),
             h.active_window_class.as_deref().unwrap_or("none"),
             h.active_window_pid
                 .map(|p| p.to_string())
@@ -263,7 +274,7 @@ pub fn format_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
         .unwrap_or_else(|| "null".to_string());
 
     format!(
-        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_used\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"cached_bytes\":{},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"hyprland_connected\":{},\"active_window\":{},\"rootless_reclaim_scopes\":{},\"zram\":[{}],\"top_scopes\":[{}],\"findings\":[{}]}}",
+        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_used\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"cached_bytes\":{},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"compositor\":{},\"hyprland_connected\":{},\"active_window\":{},\"rootless_reclaim_scopes\":{},\"zram\":[{}],\"top_scopes\":[{}],\"findings\":[{}]}}",
         json_escape(&snap.os_name),
         json_escape(&snap.kernel_release),
         snap.mem_total,
@@ -279,6 +290,10 @@ pub fn format_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
         snap.zswap.enabled,
         snap.mglru_mask.unwrap_or(0) != 0,
         snap.damon_available,
+        snap.compositor_name
+            .as_deref()
+            .map(json_escape)
+            .unwrap_or_else(|| "null".to_string()),
         snap.hyprland.is_some(),
         active_window,
         rootless_reclaim_scopes,
@@ -542,7 +557,9 @@ pub fn print_reclaim_bench_markdown(r: &ReclaimBenchResult, no_header: bool) {
 pub fn print_algo_shootout(rows: &[AlgoBenchRow], as_markdown: bool, no_header: bool) {
     if as_markdown {
         if !no_header {
-            println!("| Profile | Algorithm | 4 KiB Indep. Ratio | Stream Ratio | Raw | Stream Compr | Compress (MiB/s) | Decompress (MiB/s) |");
+            println!(
+                "| Profile | Algorithm | 4 KiB Indep. Ratio | Stream Ratio | Raw | Stream Compr | Compress (MiB/s) | Decompress (MiB/s) |"
+            );
             println!("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
         }
         for row in rows {
@@ -573,6 +590,95 @@ pub fn print_algo_shootout(rows: &[AlgoBenchRow], as_markdown: bool, no_header: 
                 row.decompress_mib_s
             );
         }
+    }
+}
+
+pub fn print_adaptive_bench(
+    naive: &AdaptiveStrategyMetrics,
+    adaptive: &AdaptiveStrategyMetrics,
+    as_markdown: bool,
+) {
+    if as_markdown {
+        println!(
+            "| Strategy | Browser Reclaimed | AI Reclaimed | ZRAM Mem Δ | Huge Pages Δ | Net DRAM Freed | Reclaim (ms) | Browser Wake (ms) | AI Wake (ms) | AI Quarantined |"
+        );
+        println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+        for m in [naive, adaptive] {
+            println!(
+                "| `{}` | {} | {} | {} | {:+} | **{}** | {:.1} | {:.1} | {:.1} | {} |",
+                m.strategy,
+                fmt_bytes(m.browser_reclaimed_bytes),
+                fmt_bytes(m.ai_reclaimed_bytes),
+                fmt_signed_bytes(m.zram_mem_delta_bytes),
+                m.zram_huge_pages_delta,
+                fmt_signed_bytes(m.net_dram_freed_bytes),
+                m.reclaim_ms,
+                m.browser_wakeup_ms,
+                m.ai_wakeup_ms,
+                if m.ai_quarantined { "YES" } else { "no" }
+            );
+        }
+    } else {
+        println!("=== ramtier live A/B: Naive vs. Closed-Loop Adaptive Reclaim ===");
+        for m in [naive, adaptive] {
+            println!(
+                "  [{}] browser={} ai={} | zram_mem={} huge={:+} | NET DRAM={} | reclaim={:.1}ms | wake(br={:.1}ms, ai={:.1}ms) | ai_quarantined={}",
+                m.strategy,
+                fmt_bytes(m.browser_reclaimed_bytes),
+                fmt_bytes(m.ai_reclaimed_bytes),
+                fmt_signed_bytes(m.zram_mem_delta_bytes),
+                m.zram_huge_pages_delta,
+                fmt_signed_bytes(m.net_dram_freed_bytes),
+                m.reclaim_ms,
+                m.browser_wakeup_ms,
+                m.ai_wakeup_ms,
+                m.ai_quarantined
+            );
+            if let (Some(br), Some(air)) = (m.learned_browser_ratio, m.learned_ai_ratio) {
+                println!(
+                    "      learned ratios on 32 MiB probes: browser={:.2}:1 (HIGH_YIELD), ai={:.2}:1 (INCOMPRESSIBLE -> QUARANTINED)",
+                    br, air
+                );
+            }
+        }
+    }
+}
+
+pub fn print_prefilter_bench(r: &PrefilterBenchResult, as_markdown: bool, no_header: bool) {
+    if as_markdown {
+        if !no_header {
+            println!(
+                "| Profile | Pages | Zero/Same | Compressible | Incompressible | Speed (ns/4K) | Scan (GiB/s) | zstd All (ms) | Pre-filtered zstd (ms) | CPU Saved |"
+            );
+            println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        }
+        println!(
+            "| `{}` | {} | {} | {} | {} | {:.0} ns | {:.2} | {:.1} | {:.1} | **{:+.1}%** |",
+            r.profile.as_str(),
+            r.total_pages,
+            r.classified_zero,
+            r.classified_compressible,
+            r.classified_incompressible,
+            r.ns_per_page,
+            r.throughput_gib_s,
+            r.all_pages_zstd_ms,
+            r.filtered_zstd_ms,
+            r.cpu_time_saved_pct
+        );
+    } else {
+        println!(
+            "  {:<8} pages={} (zero={}, comp={}, incomp={}) | {:.0} ns/page ({:.2} GiB/s) | zstd all={:.1}ms vs filtered={:.1}ms ({:+.1}%)",
+            r.profile.as_str(),
+            r.total_pages,
+            r.classified_zero,
+            r.classified_compressible,
+            r.classified_incompressible,
+            r.ns_per_page,
+            r.throughput_gib_s,
+            r.all_pages_zstd_ms,
+            r.filtered_zstd_ms,
+            r.cpu_time_saved_pct
+        );
     }
 }
 

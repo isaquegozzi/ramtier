@@ -26,9 +26,11 @@ Using an open-source, zero-dependency Rust benchmark & audit tool ([`ramtier`](h
    - Independent 4 KiB **`zstd -1`**: **`2.97:1`** (`browser`, **-40.1% RAM footprint**) / **`2.36:1`** (`mixed`, **-25.4% RAM footprint**)
    - Notably, on 4 KiB pages **`zstd -3` and `zstd -6` gave 0% extra ratio over `zstd -1`** while running 2.1–6.3× slower — making `zstd(level=1)` the sweet spot for background idle recompression.
 
-2. **Rootless proactive `memory.reclaim` on isolated `256 MiB` background scopes:**
-   - `browser` workload (`220 MiB` reclaimed): freed **+94.7 MiB net host DRAM** (`lzo-rle`) with full 256 MiB wake-up in **`318.5 ms`**.
-   - `ai-local` workload (`220 MiB` reclaimed): created **+56,294 `huge_pages`** (`1.00:1`), freeing only **`112 KiB`** — confirming empirically why incompressible buffers should be evicted via `backing_dev` (`compressed_writeback=1`) or `zswap` rather than sitting in backing-less ZRAM.
+2. **Closed-loop adaptive reclaim vs. naive reclaim (`192 MiB browser` + `192 MiB ai-local` simultaneously):**
+   - Probing each unknown background scope with `32 MiB` and inspecting `/sys/block/zram0/mm_stat` auto-classified `browser` (`1.77:1`, `HIGH_YIELD`) vs. `ai-local` (`1.00:1`, `INCOMPRESSIBLE -> QUARANTINED`).
+   - Compared to naive blind reclaim, adaptive reclaim freed **+37.0% more net DRAM** (`+76.6` vs. `+55.9 MiB`), created **-75.0% fewer `huge_pages`** (`+8,189` vs. `+32,789`), pinned **-34.2% less RAM in ZRAM**, and cut AI app wake-up time by **-71.3%** (`42.6 ms` vs. `148.6 ms`) — all **rootlessly** via user-owned `app.slice/*/memory.reclaim`.
+3. **Fast 4 KiB page entropy pre-filter (`ramtier bench-prefilter`):**
+   - A 256-probe strided classifier runs at **301–370 ns/page (10.3–12.7 GiB/s)** with **100% accuracy** across 49,152 tested pages, cutting compression CPU time by **+21.6%** on mixed desktop workloads and **+95.2%** on incompressible AI/media buffers.
 
 ## Proposed Next Steps to Evaluate Upstream
 

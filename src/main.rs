@@ -1,5 +1,6 @@
 mod bench;
 mod cli;
+mod entropy;
 mod json;
 mod model;
 mod platform;
@@ -12,14 +13,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bench::{
-    BenchConfig, BenchProfile, maybe_run_in_cgroup_chamber, run_algo_shootout, run_benchmark,
-    run_hold_mem_worker, run_reclaim_benchmark,
+    BenchConfig, BenchProfile, maybe_run_in_cgroup_chamber, run_adaptive_benchmark,
+    run_algo_shootout, run_benchmark, run_hold_mem_worker, run_prefilter_benchmark,
+    run_reclaim_benchmark,
 };
 use cli::{
-    format_audit_json, print_algo_shootout, print_audit_human, print_audit_json, print_bench_human,
-    print_bench_json, print_bench_markdown, print_outcomes, print_reclaim_bench_human,
-    print_reclaim_bench_markdown,
+    format_audit_json, print_adaptive_bench, print_algo_shootout, print_audit_human,
+    print_audit_json, print_bench_human, print_bench_json, print_bench_markdown, print_outcomes,
+    print_prefilter_bench, print_reclaim_bench_human, print_reclaim_bench_markdown,
 };
+use model::TierAction;
 use platform::MemoryPlatform;
 use platform::linux::LinuxPlatform;
 use policy::{PolicyConfig, PolicyState, audit_system, generate_profile_text, plan_actions};
@@ -86,10 +89,7 @@ fn run() -> Result<(), String> {
             let snap = platform.snapshot()?;
             let mut state = PolicyState::default();
             let actions = plan_actions(&snap, &cfg, &mut state, Instant::now());
-            let outcomes: Vec<_> = actions
-                .iter()
-                .map(|a| platform.apply(a, dry_run))
-                .collect();
+            let outcomes: Vec<_> = actions.iter().map(|a| platform.apply(a, dry_run)).collect();
             print_outcomes(&outcomes, dry_run);
             Ok(())
         }
@@ -110,10 +110,44 @@ fn run() -> Result<(), String> {
                     Ok(snap) => {
                         let actions = plan_actions(&snap, &cfg, &mut state, Instant::now());
                         if !actions.is_empty() {
-                            let outcomes: Vec<_> = actions
-                                .iter()
-                                .map(|a| platform.apply(a, dry_run))
-                                .collect();
+                            let mut outcomes = Vec::with_capacity(actions.len());
+                            for a in &actions {
+                                let before_opt =
+                                    if !dry_run && matches!(a, TierAction::ReclaimCgroup { .. }) {
+                                        platform.snapshot().ok()
+                                    } else {
+                                        None
+                                    };
+                                let outcome = platform.apply(a, dry_run);
+                                if outcome.applied
+                                    && let (
+                                        Some(before_snap),
+                                        TierAction::ReclaimCgroup { scope_name, .. },
+                                    ) = (before_opt, a)
+                                    && let Ok(after_snap) = platform.snapshot()
+                                {
+                                    let raw_name =
+                                        scope_name.split(" [").next().unwrap_or(scope_name);
+                                    if let Some(fb) = state.learner.observe_reclaim(
+                                        raw_name,
+                                        &before_snap,
+                                        &after_snap,
+                                        Instant::now(),
+                                    ) {
+                                        eprintln!(
+                                            "  [LEARNER] {} -> orig +{} MiB, mem +{} MiB, ratio {:.2}:1, class={}, huge_pages=+{}, quarantined={}",
+                                            fb.scope_name,
+                                            fb.delta_orig_bytes / (1024 * 1024),
+                                            fb.delta_mem_bytes / (1024 * 1024),
+                                            fb.observed_ratio,
+                                            fb.class.as_str(),
+                                            fb.delta_huge_pages,
+                                            fb.quarantined
+                                        );
+                                    }
+                                }
+                                outcomes.push(outcome);
+                            }
                             print_outcomes(&outcomes, dry_run);
                         }
                     }
@@ -295,6 +329,55 @@ fn run() -> Result<(), String> {
             print_algo_shootout(&rows, as_markdown, no_header);
             Ok(())
         }
+        "bench-adaptive" => {
+            let platform = LinuxPlatform::new();
+            let mut size_mb_each = 192usize;
+            let mut as_markdown = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--size-mb" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--size-mb requires MiB")?;
+                        size_mb_each = val.parse().map_err(|_| "invalid --size-mb")?;
+                    }
+                    "--markdown" => as_markdown = true,
+                    other => return Err(format!("unknown bench-adaptive flag: {other}")),
+                }
+                i += 1;
+            }
+            let (naive, adaptive) = run_adaptive_benchmark(&platform, size_mb_each)?;
+            print_adaptive_bench(&naive, &adaptive, as_markdown);
+            Ok(())
+        }
+        "bench-prefilter" => {
+            let mut profile = BenchProfile::Mixed;
+            let mut size_mb = 32usize;
+            let mut as_markdown = false;
+            let mut no_header = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--profile requires profile")?;
+                        profile = BenchProfile::from_str(val)?;
+                    }
+                    "--size-mb" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--size-mb requires MiB")?;
+                        size_mb = val.parse().map_err(|_| "invalid --size-mb")?;
+                    }
+                    "--markdown" => as_markdown = true,
+                    "--no-header" => no_header = true,
+                    other => return Err(format!("unknown bench-prefilter flag: {other}")),
+                }
+                i += 1;
+            }
+            let res = run_prefilter_benchmark(profile, size_mb)?;
+            print_prefilter_bench(&res, as_markdown, no_header);
+            Ok(())
+        }
         "_hold-mem" => {
             let mut profile = BenchProfile::Browser;
             let mut size_mb = 256usize;
@@ -382,11 +465,11 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.2.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v0.3.0 — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]
-      Inspect RAM, ZRAM, Zswap, MGLRU, DAMON, PSI, Hyprland focus, and cgroup v2 scopes.
+      Inspect RAM, ZRAM, Zswap, MGLRU, DAMON, PSI, compositor focus (Hyprland/Sway/i3/Niri), and cgroup v2 scopes.
 
   ramtier stream [--interval SECS]
       Emit newline-delimited JSON snapshots for status bars / Quickshell plugins.
@@ -395,7 +478,7 @@ USAGE:
       Compute (or apply) one tick of proactive tiered memory actions.
 
   ramtier daemon [--dry-run | --apply] [--user-only] [--interval SECS] [--mem-trigger PCT] [--min-idle SECS]
-      Run continuously with Hyprland event tracking (.socket2.sock), cooldowns, and PSI hysteresis.
+      Run continuously with closed-loop per-scope compressibility learning, compositor focus tracking, and PSI hysteresis.
 
   ramtier profile [--mode auto|zram-2stage|zram-low-memory|zswap-disk|user-daemon]
       Generate tailored drop-in configuration snippets for the detected host.
@@ -407,8 +490,14 @@ USAGE:
       Live rootless proof-of-concept: spawn an isolated scope, execute real cgroup v2 memory.reclaim,
       measure net DRAM freed into ZRAM, and time full working-set wake-up latency.
 
+  ramtier bench-adaptive [--size-mb N] [--markdown]
+      Live rootless A/B proof: Naive Reclaim vs. Closed-Loop Adaptive Reclaim on simultaneous browser + ai-local scopes.
+
+  ramtier bench-prefilter [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
+      Microbenchmark the fast 4 KiB page entropy pre-filter (ns/page, GiB/s scan speed, zstd CPU saved).
+
   ramtier bench-algos [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
-      Compare installed compressors (lzop, lz4, zstd -1/-3/-6 with 4K blocks) on generated desktop pages.
+      Compare installed compressors (lzop, lz4, zstd -1/-3/-6) with strict independent 4 KiB page ratios.
 
   ramtier watch [--interval SECS]
       Live terminal dashboard of memory tiers and top app scopes."

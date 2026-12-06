@@ -91,10 +91,7 @@ impl<'a> Parser<'a> {
             Some(b'[') => self.parse_array(),
             Some(b'{') => self.parse_object(),
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(format!(
-                "unexpected byte '{}' at {}",
-                c as char, self.pos
-            )),
+            Some(c) => Err(format!("unexpected byte '{}' at {}", c as char, self.pos)),
             None => Err("unexpected end of JSON".to_string()),
         }
     }

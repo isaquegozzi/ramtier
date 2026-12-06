@@ -7,9 +7,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::entropy::{PageClass, fast_classify_page};
 use crate::model::SystemMemorySnapshot;
 use crate::platform::MemoryPlatform;
 use crate::platform::linux::{read_cgroup_usage, read_self_cgroup_memory};
+use crate::policy::{AdaptiveScopeLearner, ScopeYieldClass};
 
 const PAGE_SIZE: usize = 4096;
 const MIB: usize = 1024 * 1024;
@@ -97,7 +99,9 @@ pub fn maybe_run_in_cgroup_chamber(
     if cfg.in_chamber {
         return None;
     }
-    let max_mb = cfg.cgroup_max_mb.unwrap_or((high_mb * 4 / 3).max(high_mb + 32));
+    let max_mb = cfg
+        .cgroup_max_mb
+        .unwrap_or((high_mb * 4 / 3).max(high_mb + 32));
     let swap_max_mb = (cfg.size_mb * 2).max(512);
     let exe = match env::current_exe() {
         Ok(p) => p,
@@ -327,13 +331,7 @@ pub fn run_reclaim_benchmark(
     let unit = format!("ramtier-reclaim-bench-{}", std::process::id());
 
     let mut child = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--unit",
-            &unit,
-        ])
+        .args(["--user", "--scope", "--quiet", "--unit", &unit])
         .arg(exe)
         .args([
             "_hold-mem",
@@ -492,7 +490,10 @@ pub struct AlgoBenchRow {
 /// Compare installed compressors (lzop, lz4, zstd levels) on realistic desktop workload pages:
 /// measures BOTH strict independent 4 KiB page ratios (matching kernel ZRAM semantics with zero
 /// cross-page dictionary) AND streaming compression/decompression throughput.
-pub fn run_algo_shootout(profile: BenchProfile, size_mb: usize) -> Result<Vec<AlgoBenchRow>, String> {
+pub fn run_algo_shootout(
+    profile: BenchProfile,
+    size_mb: usize,
+) -> Result<Vec<AlgoBenchRow>, String> {
     let total_bytes = size_mb.clamp(4, 128) * MIB;
     let num_pages = total_bytes / PAGE_SIZE;
     let mut buffer = vec![0u8; total_bytes];
@@ -507,12 +508,37 @@ pub fn run_algo_shootout(profile: BenchProfile, size_mb: usize) -> Result<Vec<Al
         );
     }
 
-    let specs: [(&str, &str, &[&str], &str, &[&str]); 5] = [
-        ("lzo (lzop -1)", "lzop", &["-1", "-c"], "lzop", &["-d", "-c"]),
+    type ToolSpec<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, &'a [&'a str]);
+    let specs: [ToolSpec<'_>; 5] = [
+        (
+            "lzo (lzop -1)",
+            "lzop",
+            &["-1", "-c"],
+            "lzop",
+            &["-d", "-c"],
+        ),
         ("lz4 -1", "lz4", &["-1", "-c"], "lz4", &["-d", "-c"]),
-        ("zstd -1", "zstd", &["-1", "-c", "-q"], "zstd", &["-d", "-c", "-q"]),
-        ("zstd -3", "zstd", &["-3", "-c", "-q"], "zstd", &["-d", "-c", "-q"]),
-        ("zstd -6", "zstd", &["-6", "-c", "-q"], "zstd", &["-d", "-c", "-q"]),
+        (
+            "zstd -1",
+            "zstd",
+            &["-1", "-c", "-q"],
+            "zstd",
+            &["-d", "-c", "-q"],
+        ),
+        (
+            "zstd -3",
+            "zstd",
+            &["-3", "-c", "-q"],
+            "zstd",
+            &["-d", "-c", "-q"],
+        ),
+        (
+            "zstd -6",
+            "zstd",
+            &["-6", "-c", "-q"],
+            "zstd",
+            &["-d", "-c", "-q"],
+        ),
     ];
 
     let sample_pages = num_pages.min(48);
@@ -579,6 +605,314 @@ pub fn run_algo_shootout(profile: BenchProfile, size_mb: usize) -> Result<Vec<Al
         return Err("no supported compression CLIs found (lzop, lz4, zstd)".to_string());
     }
     Ok(rows)
+}
+
+#[derive(Debug, Clone)]
+pub struct AdaptiveStrategyMetrics {
+    pub strategy: String,
+    pub browser_reclaimed_bytes: u64,
+    pub ai_reclaimed_bytes: u64,
+    pub zram_mem_delta_bytes: i64,
+    pub zram_huge_pages_delta: i64,
+    pub net_dram_freed_bytes: i64,
+    pub reclaim_ms: f64,
+    pub browser_wakeup_ms: f64,
+    pub ai_wakeup_ms: f64,
+    pub ai_quarantined: bool,
+    pub learned_browser_ratio: Option<f64>,
+    pub learned_ai_ratio: Option<f64>,
+}
+
+struct IsolatedApp {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    reader: BufReader<std::process::ChildStdout>,
+    cgroup_path: PathBuf,
+    scope_name: String,
+}
+
+impl IsolatedApp {
+    fn spawn(profile: BenchProfile, size_mb: usize, tag: &str) -> Result<Self, String> {
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        let unit = format!("ramtier-adapt-{tag}-{}", std::process::id());
+        let mut child = Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--unit", &unit])
+            .arg(exe)
+            .args([
+                "_hold-mem",
+                "--profile",
+                profile.as_str(),
+                "--size-mb",
+                &size_mb.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("failed spawning {tag} scope: {e}"))?;
+
+        let stdin = child.stdin.take().ok_or("missing stdin")?;
+        let stdout = child.stdout.take().ok_or("missing stdout")?;
+        let mut reader = BufReader::new(stdout);
+        let mut ready = String::new();
+        reader.read_line(&mut ready).map_err(|e| e.to_string())?;
+        let path_str = ready
+            .trim()
+            .strip_prefix("READY ")
+            .ok_or_else(|| format!("unexpected worker output: '{ready}'"))?;
+        Ok(Self {
+            child,
+            stdin,
+            reader,
+            cgroup_path: PathBuf::from(path_str),
+            scope_name: format!("{unit}.scope"),
+        })
+    }
+
+    fn reclaim(&self, mb: usize) -> Result<f64, String> {
+        let bytes = (mb as u64) * (MIB as u64);
+        let t0 = Instant::now();
+        if let Err(e) = fs::write(
+            self.cgroup_path.join("memory.reclaim"),
+            format!("{bytes}\n"),
+        ) && e.raw_os_error() != Some(11)
+        {
+            return Err(format!("memory.reclaim failed on {}: {e}", self.scope_name));
+        }
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn wake_and_wait(mut self) -> Result<f64, String> {
+        writeln!(self.stdin, "WAKE").map_err(|e| e.to_string())?;
+        self.stdin.flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        self.reader
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        let _ = self.child.wait();
+        let us: u64 = line
+            .trim()
+            .strip_prefix("WOKEN ")
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Ok(us as f64 / 1000.0)
+    }
+}
+
+/// Live rootless A/B proof comparing Naive Reclaim vs. RamTier Closed-Loop Adaptive Reclaim
+/// on two simultaneous background scopes (browser + ai-local).
+pub fn run_adaptive_benchmark(
+    platform: &dyn MemoryPlatform,
+    size_mb_each: usize,
+) -> Result<(AdaptiveStrategyMetrics, AdaptiveStrategyMetrics), String> {
+    let size_mb_each = size_mb_each.clamp(96, 384);
+    let naive_each_mb = (size_mb_each * 2) / 3; // e.g. 128 MiB each out of 192 MiB
+    let probe_mb = 32usize;
+    let adaptive_browser_followup_mb = size_mb_each.saturating_sub(probe_mb + 16);
+
+    let naive = run_one_adaptive_strategy(
+        platform,
+        "naive-blind",
+        size_mb_each,
+        false,
+        naive_each_mb,
+        probe_mb,
+        adaptive_browser_followup_mb,
+    )?;
+
+    // Let kernel free pages cleanly between runs.
+    thread::sleep(Duration::from_millis(200));
+
+    let adaptive = run_one_adaptive_strategy(
+        platform,
+        "ramtier-adaptive",
+        size_mb_each,
+        true,
+        naive_each_mb,
+        probe_mb,
+        adaptive_browser_followup_mb,
+    )?;
+
+    Ok((naive, adaptive))
+}
+
+fn run_one_adaptive_strategy(
+    platform: &dyn MemoryPlatform,
+    label: &str,
+    size_mb_each: usize,
+    use_learner: bool,
+    naive_each_mb: usize,
+    probe_mb: usize,
+    followup_mb: usize,
+) -> Result<AdaptiveStrategyMetrics, String> {
+    let browser = IsolatedApp::spawn(BenchProfile::Browser, size_mb_each, &format!("{label}-br"))?;
+    let ai = IsolatedApp::spawn(BenchProfile::AiLocal, size_mb_each, &format!("{label}-ai"))?;
+    thread::sleep(Duration::from_millis(100));
+
+    let (br_ram_before, _) = read_cgroup_usage(&browser.cgroup_path).unwrap_or((0, 0));
+    let (ai_ram_before, _) = read_cgroup_usage(&ai.cgroup_path).unwrap_or((0, 0));
+    let snap_start = platform.snapshot()?;
+
+    let mut reclaim_ms = 0.0;
+    let mut ai_quarantined = false;
+    let mut learned_browser_ratio = None;
+    let mut learned_ai_ratio = None;
+
+    if !use_learner {
+        reclaim_ms += browser.reclaim(naive_each_mb)?;
+        reclaim_ms += ai.reclaim(naive_each_mb)?;
+    } else {
+        let mut learner = AdaptiveScopeLearner::default();
+        let now = Instant::now();
+
+        // Step 1: Bounded 32 MiB probe on browser
+        let s0 = platform.snapshot()?;
+        reclaim_ms += browser.reclaim(probe_mb)?;
+        let s1 = platform.snapshot()?;
+        if let Some(fb) = learner.observe_reclaim(&browser.scope_name, &s0, &s1, now) {
+            learned_browser_ratio = Some(fb.observed_ratio);
+        }
+
+        // Step 2: Bounded 32 MiB probe on ai-local
+        let s2 = platform.snapshot()?;
+        reclaim_ms += ai.reclaim(probe_mb)?;
+        let s3 = platform.snapshot()?;
+        if let Some(fb) = learner.observe_reclaim(&ai.scope_name, &s2, &s3, now) {
+            learned_ai_ratio = Some(fb.observed_ratio);
+            ai_quarantined = fb.quarantined;
+        }
+
+        // Step 3: Allocate follow-up reclaim ONLY to non-quarantined HighYield/Moderate scopes
+        if !learner.is_quarantined(&browser.scope_name, now)
+            && learner.class_of(&browser.scope_name) != ScopeYieldClass::Incompressible
+        {
+            reclaim_ms += browser.reclaim(followup_mb)?;
+        }
+        if !learner.is_quarantined(&ai.scope_name, now) {
+            reclaim_ms += ai.reclaim(followup_mb)?;
+        }
+    }
+
+    let (br_ram_after, _) = read_cgroup_usage(&browser.cgroup_path).unwrap_or((br_ram_before, 0));
+    let (ai_ram_after, _) = read_cgroup_usage(&ai.cgroup_path).unwrap_or((ai_ram_before, 0));
+    let snap_end = platform.snapshot()?;
+
+    let (_, _, zram_mem_delta, zram_huge_delta, _, _) = zram_deltas(&snap_start, &snap_end);
+    let browser_reclaimed_bytes = br_ram_before.saturating_sub(br_ram_after);
+    let ai_reclaimed_bytes = ai_ram_before.saturating_sub(ai_ram_after);
+    let total_reclaimed = browser_reclaimed_bytes + ai_reclaimed_bytes;
+    let net_dram_freed_bytes = total_reclaimed as i64 - zram_mem_delta.max(0);
+
+    let browser_wakeup_ms = browser.wake_and_wait()?;
+    let ai_wakeup_ms = ai.wake_and_wait()?;
+
+    Ok(AdaptiveStrategyMetrics {
+        strategy: label.to_string(),
+        browser_reclaimed_bytes,
+        ai_reclaimed_bytes,
+        zram_mem_delta_bytes: zram_mem_delta,
+        zram_huge_pages_delta: zram_huge_delta,
+        net_dram_freed_bytes,
+        reclaim_ms,
+        browser_wakeup_ms,
+        ai_wakeup_ms,
+        ai_quarantined,
+        learned_browser_ratio,
+        learned_ai_ratio,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefilterBenchResult {
+    pub profile: BenchProfile,
+    pub total_pages: usize,
+    pub classified_zero: usize,
+    pub classified_compressible: usize,
+    pub classified_incompressible: usize,
+    pub ns_per_page: f64,
+    pub throughput_gib_s: f64,
+    pub all_pages_zstd_ms: f64,
+    pub filtered_zstd_ms: f64,
+    pub cpu_time_saved_pct: f64,
+}
+
+/// Microbenchmark the fast 4 KiB page entropy pre-filter (kernel mm/ / FreeBSD / Redox research).
+pub fn run_prefilter_benchmark(
+    profile: BenchProfile,
+    size_mb: usize,
+) -> Result<PrefilterBenchResult, String> {
+    let total_bytes = size_mb.clamp(8, 128) * MIB;
+    let total_pages = total_bytes / PAGE_SIZE;
+    let mut buffer = vec![0u8; total_bytes];
+    let mut rng = XorShift64::new(0x7777_8888_9999_AAAA);
+    for page_idx in 0..total_pages {
+        let start = page_idx * PAGE_SIZE;
+        fill_page(
+            &mut buffer[start..start + PAGE_SIZE],
+            page_idx,
+            profile,
+            &mut rng,
+        );
+    }
+
+    let t0 = Instant::now();
+    let mut zero = 0usize;
+    let mut comp = 0usize;
+    let mut incomp = 0usize;
+    let mut compressible_buf = Vec::with_capacity(total_bytes);
+
+    for page_idx in 0..total_pages {
+        let page = &buffer[page_idx * PAGE_SIZE..(page_idx + 1) * PAGE_SIZE];
+        match fast_classify_page(page).class {
+            PageClass::SameOrZero => zero += 1,
+            PageClass::Compressible => comp += 1,
+            PageClass::Incompressible => incomp += 1,
+        }
+    }
+    let classify_secs = t0.elapsed().as_secs_f64().max(1e-9);
+    let ns_per_page = (classify_secs * 1e9) / (total_pages as f64);
+    let throughput_gib_s = (total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / classify_secs;
+
+    // Build filtered buffer (skip incompressible pages) and compare zstd -1 time vs unfiltered.
+    let t_filt = Instant::now();
+    for page_idx in 0..total_pages {
+        let page = &buffer[page_idx * PAGE_SIZE..(page_idx + 1) * PAGE_SIZE];
+        if fast_classify_page(page).class != PageClass::Incompressible {
+            compressible_buf.extend_from_slice(page);
+        }
+    }
+    let filter_copy_ms = t_filt.elapsed().as_secs_f64() * 1000.0;
+
+    let all_pages_zstd_ms = pipe_through_tool("zstd", &["-1", "-c", "-q"], &buffer)
+        .map(|(_, s)| s * 1000.0)
+        .unwrap_or(0.0);
+    let filtered_zstd_ms = if compressible_buf.is_empty() {
+        filter_copy_ms
+    } else {
+        pipe_through_tool("zstd", &["-1", "-c", "-q"], &compressible_buf)
+            .map(|(_, s)| s * 1000.0 + (classify_secs * 1000.0))
+            .unwrap_or(0.0)
+    };
+
+    let cpu_time_saved_pct = if all_pages_zstd_ms > 0.0 {
+        ((all_pages_zstd_ms - filtered_zstd_ms) / all_pages_zstd_ms) * 100.0
+    } else {
+        0.0
+    };
+
+    Ok(PrefilterBenchResult {
+        profile,
+        total_pages,
+        classified_zero: zero,
+        classified_compressible: comp,
+        classified_incompressible: incomp,
+        ns_per_page,
+        throughput_gib_s,
+        all_pages_zstd_ms,
+        filtered_zstd_ms,
+        cpu_time_saved_pct,
+    })
 }
 
 fn pipe_through_tool(bin: &str, args: &[&str], input: &[u8]) -> Result<(Vec<u8>, f64), String> {
@@ -690,7 +1024,7 @@ fn fill_browser_page(page: &mut [u8], page_idx: usize, rng: &mut XorShift64) {
 }
 
 fn fill_structured_code_page(page: &mut [u8], page_idx: usize) {
-    for (i, chunk) in page.chunks_exact_mut(8).enumerate() {
+    for (i, chunk) in page.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         if i % 3 == 0 {
             let val = ((page_idx as u64) << 16) | (i as u64);
             chunk.copy_from_slice(&val.to_le_bytes());
@@ -702,7 +1036,7 @@ fn fill_structured_code_page(page: &mut [u8], page_idx: usize) {
 
 fn fill_ai_page(page: &mut [u8], rng: &mut XorShift64) {
     page[..128].fill(0x20);
-    for chunk in page[128..].chunks_exact_mut(8) {
+    for chunk in page[128..].as_chunks_mut::<8>().0 {
         chunk.copy_from_slice(&rng.next().to_le_bytes());
     }
 }

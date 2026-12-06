@@ -31,6 +31,7 @@ pub struct SystemMemorySnapshot {
     pub loadavg_1m: f64,
     pub cpu_count: usize,
     pub scopes: Vec<CgroupScope>,
+    pub compositor_name: Option<String>,
     pub hyprland: Option<HyprlandState>,
 }
 
