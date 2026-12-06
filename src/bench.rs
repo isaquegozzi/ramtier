@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::entropy::{PageClass, fast_classify_page};
 use crate::model::SystemMemorySnapshot;
+use crate::page_store::{STORE_PAGE_SIZE, TieredPageStore};
 use crate::platform::MemoryPlatform;
 use crate::platform::linux::{read_cgroup_usage, read_self_cgroup_memory};
 use crate::policy::{AdaptiveScopeLearner, ScopeYieldClass};
@@ -912,6 +913,91 @@ pub fn run_prefilter_benchmark(
         all_pages_zstd_ms,
         filtered_zstd_ms,
         cpu_time_saved_pct,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct PageStoreBenchResult {
+    pub profile: BenchProfile,
+    pub mode: String,
+    pub pages: usize,
+    pub effective_ratio: f64,
+    pub store_mib_s: f64,
+    pub load_mib_s: f64,
+    pub compressed_pages: usize,
+    pub bypass_prefilter_pages: usize,
+    pub bypass_low_gain_pages: usize,
+    pub verified_bit_exact: bool,
+}
+
+/// Benchmark the portable pure-Rust TieredPageStore (without vs. with 300ns entropy pre-filter)
+/// with full bit-exact round-trip verification of every 4 KiB page.
+pub fn run_page_store_benchmark(
+    profile: BenchProfile,
+    size_mb: usize,
+) -> Result<(PageStoreBenchResult, PageStoreBenchResult), String> {
+    let total_bytes = size_mb.clamp(4, 64) * MIB;
+    let num_pages = total_bytes / STORE_PAGE_SIZE;
+    let mut buffer = vec![0u8; total_bytes];
+    let mut rng = XorShift64::new(0x5150_CAFE_BABE_0001);
+    for page_idx in 0..num_pages {
+        let start = page_idx * STORE_PAGE_SIZE;
+        fill_page(
+            &mut buffer[start..start + STORE_PAGE_SIZE],
+            page_idx,
+            profile,
+            &mut rng,
+        );
+    }
+
+    let raw_mode = eval_page_store(&buffer, num_pages, profile, false)?;
+    let pre_mode = eval_page_store(&buffer, num_pages, profile, true)?;
+    Ok((raw_mode, pre_mode))
+}
+
+fn eval_page_store(
+    buffer: &[u8],
+    num_pages: usize,
+    profile: BenchProfile,
+    use_prefilter: bool,
+) -> Result<PageStoreBenchResult, String> {
+    let mut store = TieredPageStore::new(use_prefilter);
+    let t_store = Instant::now();
+    for page_idx in 0..num_pages {
+        let start = page_idx * STORE_PAGE_SIZE;
+        store.store_page(page_idx as u64, &buffer[start..start + STORE_PAGE_SIZE]);
+    }
+    let store_secs = t_store.elapsed().as_secs_f64().max(1e-9);
+
+    let mut scratch = [0u8; STORE_PAGE_SIZE];
+    let mut verified = true;
+    let t_load = Instant::now();
+    for page_idx in 0..num_pages {
+        store.load_page(page_idx as u64, &mut scratch)?;
+        let start = page_idx * STORE_PAGE_SIZE;
+        if scratch != buffer[start..start + STORE_PAGE_SIZE] {
+            verified = false;
+            break;
+        }
+    }
+    let load_secs = t_load.elapsed().as_secs_f64().max(1e-9);
+    let mib = (num_pages * STORE_PAGE_SIZE) as f64 / MIB as f64;
+
+    Ok(PageStoreBenchResult {
+        profile,
+        mode: if use_prefilter {
+            "lz4-pure+prefilter".to_string()
+        } else {
+            "lz4-pure-raw".to_string()
+        },
+        pages: num_pages,
+        effective_ratio: store.stats.effective_ratio(),
+        store_mib_s: mib / store_secs,
+        load_mib_s: mib / load_secs,
+        compressed_pages: store.stats.compressed_pages,
+        bypass_prefilter_pages: store.stats.bypass_prefilter_pages,
+        bypass_low_gain_pages: store.stats.bypass_low_gain_pages,
+        verified_bit_exact: verified,
     })
 }
 

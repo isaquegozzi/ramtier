@@ -31,6 +31,9 @@ BarWidget {
   property bool mglruOn: false
   property bool damonAvail: false
   property int rootlessScopes: 0
+  property string compositorName: "-"
+  property int learnedHighYield: 0
+  property int learnedQuarantined: 0
   property string kernelName: ""
   property var findingsList: []
 
@@ -69,6 +72,9 @@ BarWidget {
     root.mglruOn = !!data.mglru_enabled
     root.damonAvail = !!data.damon_available
     root.rootlessScopes = Number(data.rootless_reclaim_scopes) || 0
+    root.compositorName = plain(data.compositor || "-")
+    root.learnedHighYield = Number(data.learned_high_yield) || 0
+    root.learnedQuarantined = Number(data.learned_incompressible) || 0
 
     if (Array.isArray(data.zram) && data.zram.length > 0) {
       var z = data.zram[0]
@@ -265,6 +271,19 @@ BarWidget {
           .arg(root.mglruOn ? strings.t("yes") : strings.t("no"))
           .arg(root.damonAvail ? strings.t("avail") : strings.t("no"))
           .arg(Commons.I18n.formatNumber(root.rootlessScopes, 0))
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        opacity: 0.8
+      }
+
+      Text {
+        width: parent.width
+        textFormat: Text.PlainText
+        text: strings.t("learnerLine")
+          .arg(root.compositorName)
+          .arg(Commons.I18n.formatNumber(root.learnedHighYield, 0))
+          .arg(Commons.I18n.formatNumber(root.learnedQuarantined, 0))
         color: Commons.Color.popups.text
         font.family: Style.font.family
         font.pixelSize: Style.font.caption

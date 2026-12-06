@@ -1,31 +1,41 @@
 mod bench;
 mod cli;
+mod config;
 mod entropy;
 mod json;
 mod model;
+mod page_store;
 mod platform;
 mod policy;
 
 use std::env;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bench::{
     BenchConfig, BenchProfile, maybe_run_in_cgroup_chamber, run_adaptive_benchmark,
-    run_algo_shootout, run_benchmark, run_hold_mem_worker, run_prefilter_benchmark,
-    run_reclaim_benchmark,
+    run_algo_shootout, run_benchmark, run_hold_mem_worker, run_page_store_benchmark,
+    run_prefilter_benchmark, run_reclaim_benchmark,
 };
 use cli::{
     format_audit_json, print_adaptive_bench, print_algo_shootout, print_audit_human,
-    print_audit_json, print_bench_human, print_bench_json, print_bench_markdown, print_outcomes,
-    print_prefilter_bench, print_reclaim_bench_human, print_reclaim_bench_markdown,
+    print_audit_json, print_bench_human, print_bench_json, print_bench_markdown, print_completions,
+    print_learned_profiles, print_outcomes, print_page_store_bench, print_prefilter_bench,
+    print_reclaim_bench_human, print_reclaim_bench_markdown,
+};
+use config::{
+    default_learned_state_path, load_policy_config, load_policy_config_from, sample_config_text,
 };
 use model::TierAction;
 use platform::MemoryPlatform;
 use platform::linux::LinuxPlatform;
-use policy::{PolicyConfig, PolicyState, audit_system, generate_profile_text, plan_actions};
+use policy::{
+    AdaptiveScopeLearner, PolicyConfig, PolicyState, audit_system, generate_profile_text,
+    plan_actions,
+};
 
 fn main() {
     if let Err(err) = run() {
@@ -51,8 +61,10 @@ fn run() -> Result<(), String> {
             let as_json = args.iter().any(|a| a == "--json");
             let snap = platform.snapshot()?;
             let findings = audit_system(&snap);
+            let learner =
+                default_learned_state_path().map(|p| AdaptiveScopeLearner::load_from_file(&p));
             if as_json {
-                print_audit_json(&snap, &findings);
+                print_audit_json(&snap, &findings, learner.as_ref());
             } else {
                 print_audit_human(&snap, &findings);
             }
@@ -70,11 +82,21 @@ fn run() -> Result<(), String> {
                 }
                 i += 1;
             }
+            let state_path = default_learned_state_path();
             let mut stdout = std::io::stdout().lock();
             loop {
                 if let Ok(snap) = platform.snapshot() {
                     let findings = audit_system(&snap);
-                    if writeln!(stdout, "{}", format_audit_json(&snap, &findings)).is_err() {
+                    let learner = state_path
+                        .as_deref()
+                        .map(AdaptiveScopeLearner::load_from_file);
+                    if writeln!(
+                        stdout,
+                        "{}",
+                        format_audit_json(&snap, &findings, learner.as_ref())
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                     let _ = stdout.flush();
@@ -83,11 +105,30 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        "learned" => {
+            let learner = default_learned_state_path()
+                .map(|p| AdaptiveScopeLearner::load_from_file(&p))
+                .unwrap_or_default();
+            print_learned_profiles(&learner);
+            Ok(())
+        }
+        "completions" => {
+            let shell = args
+                .get(1)
+                .map(|s| s.as_str())
+                .ok_or("usage: ramtier completions bash|zsh|fish")?;
+            print_completions(shell)
+        }
         "plan" => {
             let platform = LinuxPlatform::new();
             let (cfg, dry_run, _) = parse_policy_flags(&args[1..])?;
             let snap = platform.snapshot()?;
-            let mut state = PolicyState::default();
+            let mut state = PolicyState {
+                learner: default_learned_state_path()
+                    .map(|p| AdaptiveScopeLearner::load_from_file(&p))
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
             let actions = plan_actions(&snap, &cfg, &mut state, Instant::now());
             let outcomes: Vec<_> = actions.iter().map(|a| platform.apply(a, dry_run)).collect();
             print_outcomes(&outcomes, dry_run);
@@ -96,14 +137,22 @@ fn run() -> Result<(), String> {
         "daemon" => {
             let platform = LinuxPlatform::with_hyprland_events();
             let (cfg, dry_run, interval_secs) = parse_policy_flags(&args[1..])?;
-            let mut state = PolicyState::default();
+            let state_path = default_learned_state_path();
+            let mut state = PolicyState {
+                learner: state_path
+                    .as_deref()
+                    .map(AdaptiveScopeLearner::load_from_file)
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
             eprintln!(
-                "ramtier daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s)",
+                "ramtier v0.4.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
                 if dry_run { "dry-run" } else { "apply" },
                 cfg.user_only,
                 interval_secs,
                 cfg.mem_used_trigger_pct,
-                cfg.min_idle_secs
+                cfg.min_idle_secs,
+                state.learner.profiles.len()
             );
             loop {
                 match platform.snapshot() {
@@ -111,6 +160,7 @@ fn run() -> Result<(), String> {
                         let actions = plan_actions(&snap, &cfg, &mut state, Instant::now());
                         if !actions.is_empty() {
                             let mut outcomes = Vec::with_capacity(actions.len());
+                            let mut learned_dirty = false;
                             for a in &actions {
                                 let before_opt =
                                     if !dry_run && matches!(a, TierAction::ReclaimCgroup { .. }) {
@@ -134,6 +184,7 @@ fn run() -> Result<(), String> {
                                         &after_snap,
                                         Instant::now(),
                                     ) {
+                                        learned_dirty = true;
                                         eprintln!(
                                             "  [LEARNER] {} -> orig +{} MiB, mem +{} MiB, ratio {:.2}:1, class={}, huge_pages=+{}, quarantined={}",
                                             fb.scope_name,
@@ -147,6 +198,12 @@ fn run() -> Result<(), String> {
                                     }
                                 }
                                 outcomes.push(outcome);
+                            }
+                            if learned_dirty
+                                && let Some(ref p) = state_path
+                                && let Err(e) = state.learner.save_to_file(p)
+                            {
+                                eprintln!("  [LEARNER] persist failed: {e}");
                             }
                             print_outcomes(&outcomes, dry_run);
                         }
@@ -166,6 +223,10 @@ fn run() -> Result<(), String> {
                     mode = args.get(i).ok_or("--mode requires value")?.clone();
                 }
                 i += 1;
+            }
+            if mode == "config" {
+                print!("{}", sample_config_text());
+                return Ok(());
             }
             let snap = platform.snapshot()?;
             let text = generate_profile_text(&snap, &mode)?;
@@ -378,6 +439,34 @@ fn run() -> Result<(), String> {
             print_prefilter_bench(&res, as_markdown, no_header);
             Ok(())
         }
+        "bench-store" => {
+            let mut profile = BenchProfile::Mixed;
+            let mut size_mb = 32usize;
+            let mut as_markdown = false;
+            let mut no_header = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--profile requires profile")?;
+                        profile = BenchProfile::from_str(val)?;
+                    }
+                    "--size-mb" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--size-mb requires MiB")?;
+                        size_mb = val.parse().map_err(|_| "invalid --size-mb")?;
+                    }
+                    "--markdown" => as_markdown = true,
+                    "--no-header" => no_header = true,
+                    other => return Err(format!("unknown bench-store flag: {other}")),
+                }
+                i += 1;
+            }
+            let (raw, pre) = run_page_store_benchmark(profile, size_mb)?;
+            print_page_store_bench(&raw, &pre, as_markdown, no_header);
+            Ok(())
+        }
         "_hold-mem" => {
             let mut profile = BenchProfile::Browser;
             let mut size_mb = 256usize;
@@ -425,13 +514,27 @@ fn run() -> Result<(), String> {
 }
 
 fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), String> {
-    let mut cfg = PolicyConfig::default();
+    let mut cfg = load_policy_config();
+    let mut j = 0;
+    while j < args.len() {
+        if args[j] == "--config" {
+            let p = args.get(j + 1).ok_or("--config requires path")?;
+            cfg = load_policy_config_from(&PathBuf::from(p))?;
+            j += 2;
+        } else {
+            j += 1;
+        }
+    }
+
     let mut dry_run = true;
     let mut interval_secs = 5u64;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--config" => {
+                i += 1;
+            }
             "--dry-run" => dry_run = true,
             "--apply" => dry_run = false,
             "--user-only" => cfg.user_only = true,
@@ -465,7 +568,7 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.3.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v0.4.0 — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]
@@ -474,21 +577,23 @@ USAGE:
   ramtier stream [--interval SECS]
       Emit newline-delimited JSON snapshots for status bars / Quickshell plugins.
 
-  ramtier plan [--dry-run | --apply] [--user-only] [--mem-trigger PCT] [--min-idle SECS]
+  ramtier plan [--config PATH] [--dry-run | --apply] [--user-only] [--mem-trigger PCT] [--min-idle SECS]
       Compute (or apply) one tick of proactive tiered memory actions.
 
-  ramtier daemon [--dry-run | --apply] [--user-only] [--interval SECS] [--mem-trigger PCT] [--min-idle SECS]
-      Run continuously with closed-loop per-scope compressibility learning, compositor focus tracking, and PSI hysteresis.
+  ramtier daemon [--config PATH] [--dry-run | --apply] [--user-only] [--interval SECS] [--mem-trigger PCT] [--min-idle SECS]
+      Run continuously with persistent per-scope compressibility learning, safety exclusions, and PSI hysteresis.
 
-  ramtier profile [--mode auto|zram-2stage|zram-low-memory|zswap-disk|user-daemon]
-      Generate tailored drop-in configuration snippets for the detected host.
+  ramtier learned
+      Show persisted per-app compressibility classifications (~/.local/state/ramtier/learned.tsv).
+
+  ramtier profile [--mode auto|zram-2stage|zram-low-memory|zswap-disk|user-daemon|config]
+      Generate tailored drop-in configuration snippets or a sample config.conf.
 
   ramtier bench [--profile mixed|browser|ai] [--size-mb N] [--rounds N] [--cgroup-high-mb M] [--cgroup-max-mb K] [--json | --markdown [--no-header]]
       Run a safe desktop memory benchmark (optionally inside an isolated cgroup v2 swap pressure chamber).
 
   ramtier bench-reclaim [--profile browser|mixed|ai] [--size-mb N] [--reclaim-mb R] [--markdown [--no-header]]
-      Live rootless proof-of-concept: spawn an isolated scope, execute real cgroup v2 memory.reclaim,
-      measure net DRAM freed into ZRAM, and time full working-set wake-up latency.
+      Live rootless proof-of-concept: execute real cgroup v2 memory.reclaim and measure net DRAM freed + wake-up.
 
   ramtier bench-adaptive [--size-mb N] [--markdown]
       Live rootless A/B proof: Naive Reclaim vs. Closed-Loop Adaptive Reclaim on simultaneous browser + ai-local scopes.
@@ -496,8 +601,14 @@ USAGE:
   ramtier bench-prefilter [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
       Microbenchmark the fast 4 KiB page entropy pre-filter (ns/page, GiB/s scan speed, zstd CPU saved).
 
+  ramtier bench-store [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
+      Benchmark the portable pure-Rust TieredPageStore (Redox OS / FreeBSD prototype) with bit-exact verification.
+
   ramtier bench-algos [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
       Compare installed compressors (lzop, lz4, zstd -1/-3/-6) with strict independent 4 KiB page ratios.
+
+  ramtier completions <bash|zsh|fish>
+      Generate shell completion script.
 
   ramtier watch [--interval SECS]
       Live terminal dashboard of memory tiers and top app scopes."

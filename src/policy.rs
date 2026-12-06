@@ -1,6 +1,9 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::config::DEFAULT_EXCLUDED_SUBSTRINGS;
 use crate::model::{AuditFinding, Severity, SystemMemorySnapshot, TierAction};
 
 const MIB: u64 = 1024 * 1024;
@@ -24,6 +27,7 @@ pub struct PolicyConfig {
     pub zram_op_cooldown: Duration,
     pub max_load_ratio_for_recomp: f64,
     pub user_only: bool,
+    pub excluded_substrings: Vec<String>,
 }
 
 impl Default for PolicyConfig {
@@ -45,8 +49,52 @@ impl Default for PolicyConfig {
             zram_op_cooldown: Duration::from_secs(300),
             max_load_ratio_for_recomp: 0.65,
             user_only: false,
+            excluded_substrings: DEFAULT_EXCLUDED_SUBSTRINGS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         }
     }
+}
+
+impl PolicyConfig {
+    pub fn is_scope_excluded(&self, scope_name: &str, window_classes: &[String]) -> bool {
+        let lower = scope_name.to_ascii_lowercase();
+        for pat in &self.excluded_substrings {
+            if lower.contains(pat.as_str()) {
+                return true;
+            }
+            if window_classes
+                .iter()
+                .any(|c| c.to_ascii_lowercase().contains(pat.as_str()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Normalize transient systemd scope names by removing trailing numeric PID suffixes
+/// so learned compressibility profiles persist across restarts (e.g. `app-chromium-4421.scope` -> `app-chromium`).
+pub fn normalize_scope_key(scope_name: &str) -> String {
+    let base = scope_name
+        .split(" [")
+        .next()
+        .unwrap_or(scope_name)
+        .trim()
+        .trim_end_matches(".scope")
+        .trim_end_matches(".service");
+
+    // Strip trailing `-<digits>` (typical uwsm / systemd transient scope PID suffix).
+    if let Some((prefix, suffix)) = base.rsplit_once('-')
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return prefix.to_ascii_lowercase();
+    }
+    base.to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +106,15 @@ pub enum ScopeYieldClass {
 }
 
 impl ScopeYieldClass {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "HIGH_YIELD" => Self::HighYield,
+            "MODERATE" => Self::Moderate,
+            "INCOMPRESSIBLE" => Self::Incompressible,
+            _ => Self::Unknown,
+        }
+    }
+
     pub fn priority_rank(self) -> u8 {
         match self {
             Self::HighYield => 3,
@@ -85,6 +142,7 @@ pub struct ScopeYieldProfile {
     pub total_mem_bytes: u64,
     pub total_huge_pages: u64,
     pub quarantined_until: Option<Instant>,
+    pub updated_unix_secs: u64,
     pub class: ScopeYieldClass,
 }
 
@@ -110,18 +168,106 @@ pub struct AdaptiveScopeLearner {
 
 impl AdaptiveScopeLearner {
     pub fn class_of(&self, scope_name: &str) -> ScopeYieldClass {
+        let key = normalize_scope_key(scope_name);
         self.profiles
-            .get(scope_name)
+            .get(&key)
             .map(|p| p.class)
             .unwrap_or(ScopeYieldClass::Unknown)
     }
 
     pub fn is_quarantined(&self, scope_name: &str, now: Instant) -> bool {
+        let key = normalize_scope_key(scope_name);
         self.profiles
-            .get(scope_name)
+            .get(&key)
             .and_then(|p| p.quarantined_until)
             .map(|until| now < until)
             .unwrap_or(false)
+    }
+
+    pub fn summary_counts(&self) -> (usize, usize, usize) {
+        let mut high = 0;
+        let mut incomp = 0;
+        for p in self.profiles.values() {
+            match p.class {
+                ScopeYieldClass::HighYield => high += 1,
+                ScopeYieldClass::Incompressible => incomp += 1,
+                _ => {}
+            }
+        }
+        (high, incomp, self.profiles.len())
+    }
+
+    pub fn load_from_file(path: &Path) -> Self {
+        let mut learner = Self::default();
+        let Ok(content) = fs::read_to_string(path) else {
+            return learner;
+        };
+        let now_unix = unix_now_secs();
+        let now_inst = Instant::now();
+        let max_age_secs = 7 * 24 * 3600;
+
+        for line in content.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 8 {
+                continue;
+            }
+            let updated_unix_secs: u64 = cols[7].parse().unwrap_or(0);
+            if now_unix.saturating_sub(updated_unix_secs) > max_age_secs {
+                continue;
+            }
+            let class = ScopeYieldClass::from_str(cols[1]);
+            let quarantined_until = if class == ScopeYieldClass::Incompressible {
+                Some(now_inst + Duration::from_secs(1800))
+            } else {
+                None
+            };
+            learner.profiles.insert(
+                cols[0].to_string(),
+                ScopeYieldProfile {
+                    ewma_ratio: cols[2].parse().unwrap_or(1.0),
+                    observations: cols[3].parse().unwrap_or(1),
+                    total_orig_bytes: cols[4].parse().unwrap_or(0),
+                    total_mem_bytes: cols[5].parse().unwrap_or(0),
+                    total_huge_pages: cols[6].parse().unwrap_or(0),
+                    quarantined_until,
+                    updated_unix_secs,
+                    class,
+                },
+            );
+        }
+        learner
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = String::from(
+            "# key\tclass\tewma_ratio\tobservations\ttotal_orig\ttotal_mem\ttotal_huge\tupdated_unix\n",
+        );
+        let mut keys: Vec<&String> = self.profiles.keys().collect();
+        keys.sort();
+        for k in keys {
+            let p = &self.profiles[k];
+            out.push_str(&format!(
+                "{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\n",
+                k,
+                p.class.as_str(),
+                p.ewma_ratio,
+                p.observations,
+                p.total_orig_bytes,
+                p.total_mem_bytes,
+                p.total_huge_pages,
+                p.updated_unix_secs
+            ));
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        fs::write(&tmp, out).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn observe_reclaim(
@@ -151,9 +297,11 @@ impl AdaptiveScopeLearner {
         let huge_frac = huge_bytes as f64 / delta_orig as f64;
         let has_backing_dev = az.backing_dev.is_some();
 
+        let key = normalize_scope_key(scope_name);
+        let now_unix = unix_now_secs();
         let entry = self
             .profiles
-            .entry(scope_name.to_string())
+            .entry(key.clone())
             .or_insert_with(|| ScopeYieldProfile {
                 ewma_ratio: observed_ratio,
                 observations: 0,
@@ -161,6 +309,7 @@ impl AdaptiveScopeLearner {
                 total_mem_bytes: 0,
                 total_huge_pages: 0,
                 quarantined_until: None,
+                updated_unix_secs: now_unix,
                 class: ScopeYieldClass::Unknown,
             });
 
@@ -173,6 +322,7 @@ impl AdaptiveScopeLearner {
         entry.total_orig_bytes += delta_orig;
         entry.total_mem_bytes += delta_mem;
         entry.total_huge_pages += delta_huge;
+        entry.updated_unix_secs = now_unix;
 
         let mut quarantined = false;
         if !has_backing_dev && (entry.ewma_ratio < 1.15 || huge_frac > 0.65) {
@@ -188,7 +338,7 @@ impl AdaptiveScopeLearner {
         }
 
         Some(ReclaimFeedback {
-            scope_name: scope_name.to_string(),
+            scope_name: key,
             delta_orig_bytes: delta_orig,
             delta_mem_bytes: delta_mem,
             delta_huge_pages: delta_huge,
@@ -197,6 +347,13 @@ impl AdaptiveScopeLearner {
             quarantined,
         })
     }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Default)]
@@ -401,6 +558,9 @@ pub fn plan_actions(
             .iter()
             .filter(|s| {
                 if !s.has_reclaim_knob || s.is_focused || s.is_visible_on_active_workspace {
+                    return false;
+                }
+                if cfg.is_scope_excluded(&s.name, &s.window_classes) {
                     return false;
                 }
                 if cfg.user_only && !s.reclaim_writable {
@@ -851,5 +1011,32 @@ mod tests {
             .expect("feedback");
         assert_eq!(fb_br.class, ScopeYieldClass::HighYield);
         assert!(!fb_br.quarantined);
+
+        // Verify normalized key persists across transient PID changes and round-trips to disk.
+        assert_eq!(
+            normalize_scope_key("app-chromium-12345.scope"),
+            "app-chromium"
+        );
+        let tmp_path =
+            std::env::temp_dir().join(format!("ramtier-test-learned-{}.tsv", std::process::id()));
+        learner.save_to_file(&tmp_path).expect("save tsv");
+        let reloaded = AdaptiveScopeLearner::load_from_file(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(
+            reloaded.class_of("app-ollama-9999.scope"),
+            ScopeYieldClass::Incompressible
+        );
+        assert_eq!(
+            reloaded.class_of("app-browser-7777.scope"),
+            ScopeYieldClass::HighYield
+        );
+    }
+
+    #[test]
+    fn default_safety_exclusions_protect_audio_and_compositor() {
+        let cfg = PolicyConfig::default();
+        assert!(cfg.is_scope_excluded("pipewire.service", &[]));
+        assert!(cfg.is_scope_excluded("app-custom.scope", &["omarchy-shell".to_string()]));
+        assert!(!cfg.is_scope_excluded("app-chromium-1234.scope", &["chromium".to_string()]));
     }
 }

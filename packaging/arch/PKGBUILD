@@ -1,0 +1,58 @@
+# Maintainer: Isaque Gozzi <isaque.gozzi@gmail.com>
+pkgname=ramtier
+pkgver=0.4.0
+pkgrel=1
+pkgdesc='Proactive tiered RAM compression, closed-loop cgroup v2 reclaim, and desktop memory benchmark toolkit'
+arch=('x86_64' 'aarch64')
+url='https://github.com/isaquegozzi/ramtier'
+license=('MIT')
+makedepends=('cargo')
+optdepends=(
+  'hyprland: real-time event-driven window focus tracking (.socket2.sock)'
+  'sway: i3-ipc workspace & focus tracking'
+  'niri: JSON IPC focus tracking'
+  'zstd: independent 4 KiB algorithm shootout & pre-filter benchmark'
+  'lz4: algorithm shootout benchmark'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/isaquegozzi/${pkgname}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --all-targets
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 "target/release/${pkgname}" "${pkgdir}/usr/bin/${pkgname}"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 docs/BENCHMARK_RESULTS.md "${pkgdir}/usr/share/doc/${pkgname}/BENCHMARK_RESULTS.md"
+  install -Dm644 contrib/omarchy/ramtierd.service "${pkgdir}/usr/lib/systemd/system/ramtierd.service"
+  install -Dm644 contrib/omarchy/ramtier-user.service "${pkgdir}/usr/lib/systemd/user/ramtier.service"
+  sed -i 's|/usr/local/bin/ramtier|/usr/bin/ramtier|g' "${pkgdir}/usr/lib/systemd/system/ramtierd.service"
+  sed -i 's|%h/.local/bin/ramtier|/usr/bin/ramtier|g' "${pkgdir}/usr/lib/systemd/user/ramtier.service"
+
+  # Shell completions
+  install -d "${pkgdir}/usr/share/bash-completion/completions" \
+             "${pkgdir}/usr/share/zsh/site-functions" \
+             "${pkgdir}/usr/share/fish/vendor_completions.d"
+  "target/release/${pkgname}" completions bash > "${pkgdir}/usr/share/bash-completion/completions/${pkgname}"
+  "target/release/${pkgname}" completions zsh  > "${pkgdir}/usr/share/zsh/site-functions/_${pkgname}"
+  "target/release/${pkgname}" completions fish > "${pkgdir}/usr/share/fish/vendor_completions.d/${pkgname}.fish"
+}

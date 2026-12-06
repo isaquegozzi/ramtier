@@ -8,6 +8,7 @@
   "hugeLine": "Páginas incompressíveis (huge): %1 MiB",
   "psiLine": "Pressão PSI: some %1% · full %2%",
   "subsystemsLine": "MGLRU: %1 · DAMON: %2 · scopes rootless: %3",
+  "learnerLine": "Compositor: %1 · aprendidos: %2 alto ganho / %3 quarentena",
   "findingsHeader": "Achados arquiteturais (%1)",
   "findingsNone": "Nenhuma brecha detectada",
   "yes": "ativo",

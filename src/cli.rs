@@ -1,8 +1,10 @@
 use crate::bench::{
-    AdaptiveStrategyMetrics, AlgoBenchRow, BenchResult, PrefilterBenchResult, ReclaimBenchResult,
+    AdaptiveStrategyMetrics, AlgoBenchRow, BenchResult, PageStoreBenchResult, PrefilterBenchResult,
+    ReclaimBenchResult,
 };
 use crate::json::json_escape;
 use crate::model::{ActionOutcome, AuditFinding, SystemMemorySnapshot, TierAction};
+use crate::policy::AdaptiveScopeLearner;
 
 const KIB: f64 = 1024.0;
 const MIB: f64 = 1024.0 * 1024.0;
@@ -205,7 +207,11 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
     }
 }
 
-pub fn format_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) -> String {
+pub fn format_audit_json(
+    snap: &SystemMemorySnapshot,
+    findings: &[AuditFinding],
+    learner: Option<&AdaptiveScopeLearner>,
+) -> String {
     let mut zram_items = Vec::new();
     for z in &snap.zram_devices {
         zram_items.push(format!(
@@ -266,6 +272,8 @@ pub fn format_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
     }
 
     let rootless_reclaim_scopes = snap.scopes.iter().filter(|s| s.reclaim_writable).count();
+    let (learned_high, learned_incomp, learned_total) =
+        learner.map(|l| l.summary_counts()).unwrap_or((0, 0, 0));
     let active_window = snap
         .hyprland
         .as_ref()
@@ -274,7 +282,7 @@ pub fn format_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
         .unwrap_or_else(|| "null".to_string());
 
     format!(
-        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_used\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"cached_bytes\":{},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"compositor\":{},\"hyprland_connected\":{},\"active_window\":{},\"rootless_reclaim_scopes\":{},\"zram\":[{}],\"top_scopes\":[{}],\"findings\":[{}]}}",
+        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_used\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"cached_bytes\":{},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"compositor\":{},\"hyprland_connected\":{},\"active_window\":{},\"rootless_reclaim_scopes\":{},\"learned_high_yield\":{},\"learned_incompressible\":{},\"learned_total\":{},\"zram\":[{}],\"top_scopes\":[{}],\"findings\":[{}]}}",
         json_escape(&snap.os_name),
         json_escape(&snap.kernel_release),
         snap.mem_total,
@@ -297,14 +305,21 @@ pub fn format_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
         snap.hyprland.is_some(),
         active_window,
         rootless_reclaim_scopes,
+        learned_high,
+        learned_incomp,
+        learned_total,
         zram_items.join(","),
         scope_items.join(","),
         finding_items.join(",")
     )
 }
 
-pub fn print_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) {
-    println!("{}", format_audit_json(snap, findings));
+pub fn print_audit_json(
+    snap: &SystemMemorySnapshot,
+    findings: &[AuditFinding],
+    learner: Option<&AdaptiveScopeLearner>,
+) {
+    println!("{}", format_audit_json(snap, findings, learner));
 }
 
 pub fn print_outcomes(outcomes: &[ActionOutcome], dry_run: bool) {
@@ -679,6 +694,137 @@ pub fn print_prefilter_bench(r: &PrefilterBenchResult, as_markdown: bool, no_hea
             r.filtered_zstd_ms,
             r.cpu_time_saved_pct
         );
+    }
+}
+
+pub fn print_page_store_bench(
+    raw: &PageStoreBenchResult,
+    pre: &PageStoreBenchResult,
+    as_markdown: bool,
+    no_header: bool,
+) {
+    if as_markdown {
+        if !no_header {
+            println!(
+                "| Profile | Mode | Pages (4K) | Ratio | Store (MiB/s) | Load (MiB/s) | Compr | PreFilter Bypass | Bit-Exact |"
+            );
+            println!("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+        }
+        for r in [raw, pre] {
+            println!(
+                "| `{}` | `{}` | {} | **{:.2}:1** | {:.1} | {:.1} | {} | {} | {} |",
+                r.profile.as_str(),
+                r.mode,
+                r.pages,
+                r.effective_ratio,
+                r.store_mib_s,
+                r.load_mib_s,
+                r.compressed_pages,
+                r.bypass_prefilter_pages,
+                if r.verified_bit_exact { "yes" } else { "NO" }
+            );
+        }
+    } else {
+        for r in [raw, pre] {
+            println!(
+                "  {:<8} {:<18} pages={} ratio={:.2}:1 | store={:>6.1} MiB/s | load={:>7.1} MiB/s | comp={} prefilter_skip={} low_gain={} bit_exact={}",
+                r.profile.as_str(),
+                r.mode,
+                r.pages,
+                r.effective_ratio,
+                r.store_mib_s,
+                r.load_mib_s,
+                r.compressed_pages,
+                r.bypass_prefilter_pages,
+                r.bypass_low_gain_pages,
+                r.verified_bit_exact
+            );
+        }
+    }
+}
+
+pub fn print_learned_profiles(learner: &AdaptiveScopeLearner) {
+    if learner.profiles.is_empty() {
+        println!(
+            "No learned scope profiles persisted yet (run `ramtier daemon --apply` to learn)."
+        );
+        return;
+    }
+    println!(
+        "{:<34} {:<15} {:>8} {:>5} {:>10} {:>10} {:>8}",
+        "SCOPE KEY", "CLASS", "RATIO", "OBS", "ORIG", "ZRAM MEM", "HUGE"
+    );
+    let mut keys: Vec<&String> = learner.profiles.keys().collect();
+    keys.sort();
+    for k in keys {
+        let p = &learner.profiles[k];
+        println!(
+            "{:<34} {:<15} {:>7.2}x {:>5} {:>10} {:>10} {:>8}",
+            truncate(k, 34),
+            p.class.as_str(),
+            p.ewma_ratio,
+            p.observations,
+            fmt_bytes(p.total_orig_bytes),
+            fmt_bytes(p.total_mem_bytes),
+            p.total_huge_pages
+        );
+    }
+}
+
+pub fn print_completions(shell: &str) -> Result<(), String> {
+    match shell {
+        "bash" => {
+            println!(
+                r#"_ramtier_completions() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    local cmds="audit stream plan daemon profile learned bench bench-reclaim bench-adaptive bench-prefilter bench-store bench-algos completions watch help"
+    if [[ ${{COMP_CWORD}} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+    fi
+}}
+complete -F _ramtier_completions ramtier"#
+            );
+            Ok(())
+        }
+        "zsh" => {
+            println!(
+                r#"#compdef ramtier
+_ramtier() {{
+    local -a commands
+    commands=(
+        'audit:Inspect RAM, ZRAM, Zswap, PSI, compositor focus, and cgroup v2 scopes'
+        'stream:Emit newline-delimited JSON snapshots'
+        'plan:Preview or execute one proactive tiering tick'
+        'daemon:Run continuous adaptive tiered memory daemon'
+        'profile:Generate tailored Omarchy/Linux configs'
+        'learned:Show persisted per-app compressibility profiles'
+        'bench:Run desktop workload benchmark or cgroup pressure chamber'
+        'bench-reclaim:Live rootless memory.reclaim proof-of-concept'
+        'bench-adaptive:Live A/B Naive vs Closed-Loop Adaptive Reclaim'
+        'bench-prefilter:Benchmark 300ns/4K page entropy pre-filter'
+        'bench-store:Benchmark portable pure-Rust TieredPageStore'
+        'bench-algos:Strict independent 4K page compressor shootout'
+        'completions:Generate shell completion scripts'
+        'watch:Live terminal dashboard'
+    )
+    _describe 'command' commands
+}}
+compdef _ramtier ramtier"#
+            );
+            Ok(())
+        }
+        "fish" => {
+            println!(
+                r#"complete -c ramtier -f
+for cmd in audit stream plan daemon profile learned bench bench-reclaim bench-adaptive bench-prefilter bench-store bench-algos completions watch
+    complete -c ramtier -n "__fish_use_subcommand" -a "$cmd"
+end"#
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unsupported shell '{other}' (expected: bash, zsh, fish)"
+        )),
     }
 }
 

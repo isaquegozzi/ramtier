@@ -134,3 +134,29 @@ ramtier bench-prefilter --profile ai      --size-mb 64 --markdown --no-header
 - **100.0% classification accuracy** across all 49,152 tested 4 KiB pages (**0 false positives** on `browser`, exact 75%/25% split on `mixed`, **0 false negatives** on `ai-local` even with 128-byte uniform headers).
 - Scans at **10.3–12.7 GiB/s (~301–370 ns/page)** in pure single-threaded Rust, saving **+21.6% compression CPU** on mixed desktop workloads and **+95.2% CPU** on high-entropy AI/media workloads.
 
+---
+
+## Experiment 6: Portable Pure-Rust `TieredPageStore` (`ramtier bench-store`)
+
+**Method:** Benchmark `ramtier`'s zero-dependency, zero-`unsafe` LZ4-block 4 KiB page store (`src/page_store.rs` — executable prototype for **Redox OS `memcomp:`** and **FreeBSD**) without vs. with our 300 ns entropy pre-filter across `32 MiB` (`8,192` pages per profile), verifying **bit-exact round-trip decompression of every single page**.
+
+```bash
+ramtier bench-store --profile browser --size-mb 32 --markdown
+ramtier bench-store --profile mixed   --size-mb 32 --markdown --no-header
+ramtier bench-store --profile ai      --size-mb 32 --markdown --no-header
+```
+
+| Profile | Mode | Pages (4K) | Ratio | Store (MiB/s) | Load (MiB/s) | Compr | PreFilter Bypass | Bit-Exact |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `browser` | `lz4-pure-raw` | 8,192 | **1.81:1** | 280.3 | 1,270.2 | 8,192 | 0 | yes |
+| `browser` | `lz4-pure+prefilter` | 8,192 | **1.81:1** | **281.5** | 1,186.2 | 8,192 | 0 | yes |
+| `mixed` | `lz4-pure-raw` | 8,192 | **1.73:1** | 253.0 | 1,419.6 | 6,144 | 0 | yes |
+| `mixed` | **`lz4-pure+prefilter`** | 8,192 | **1.73:1** | **450.9 (+78.2%)** | **1,432.6** | 6,144 | **2,048** | yes |
+| `ai-local` | `lz4-pure-raw` | 8,192 | **1.00:1** | 156.6 | 7,312.1 | 0 | 0 | yes |
+| `ai-local` | **`lz4-pure+prefilter`** | 8,192 | **1.00:1** | **1,730.8 (11.1×)** | 6,699.2 | 0 | **8,192** | yes |
+
+### Key Findings
+- Pure safe Rust LZ4-block matches C `lz4 -1` (`1.81:1`) and live Linux 7.3 kernel `lzo-rle` (`1.79:1` / `1.74:1`) while decompressing at **1.2–1.4 GiB/s**.
+- Integrating the 300 ns entropy pre-filter accelerates `mixed` writes by **+78.2%** and `ai-local` incompressible writes by **11.1×** with **0% ratio loss** and **100% bit-exact verification across 24,576 pages**.
+
+
