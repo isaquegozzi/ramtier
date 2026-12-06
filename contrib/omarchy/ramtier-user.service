@@ -1,0 +1,16 @@
+[Unit]
+Description=ramtier rootless Tier-1 proactive background app memory reclaim
+After=graphical-session.target
+
+[Service]
+Type=simple
+# Runs 100% unprivileged using user-owned cgroup v2 app.slice/*/memory.reclaim
+# and Hyprland .socket2.sock focus tracking. Switch --dry-run to --apply when ready.
+ExecStart=%h/.local/bin/ramtier daemon --user-only --dry-run --interval 5 --min-idle 180
+Restart=on-failure
+RestartSec=5
+Nice=10
+MemoryMax=24M
+
+[Install]
+WantedBy=graphical-session.target

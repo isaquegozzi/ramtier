@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible safe benchmark suite runner for ramtier.
-# Runs across mixed, browser, and ai-local profiles without modifying system settings.
-# To compare Omarchy profiles (Baseline vs 2-stage ZRAM vs Zswap), run this script
-# once under each boot/runtime configuration and save outputs under bench-results/.
+# Reproducible safe benchmark suite runner for ramtier v0.2.0.
+# Runs rootless cgroup v2 pressure chamber, rootless memory.reclaim proof,
+# and independent 4 KiB algorithm shootout without modifying system settings.
 
 BIN="${RAMTIER_BIN:-./target/release/ramtier}"
 SIZE_MB="${RAMTIER_SIZE_MB:-256}"
-ROUNDS="${RAMTIER_ROUNDS:-3}"
+HIGH_MB="${RAMTIER_HIGH_MB:-96}"
+MAX_MB="${RAMTIER_MAX_MB:-128}"
+ROUNDS="${RAMTIER_ROUNDS:-2}"
 LABEL="${1:-baseline}"
 OUT_DIR="bench-results"
 
@@ -26,19 +27,30 @@ REPORT="$OUT_DIR/${LABEL}-${STAMP}.md"
   echo
   echo "- Date: $(date -Is)"
   echo "- Host kernel: $(uname -r)"
-  echo "- Workload size: ${SIZE_MB} MiB x ${ROUNDS} rounds"
+  echo "- Chamber: ${SIZE_MB} MiB inside MemoryHigh=${HIGH_MB}M / MemoryMax=${MAX_MB}M (${ROUNDS} rounds)"
   echo
-  echo "## System Audit Snapshot"
+  echo "## 1. System Audit Snapshot"
   echo '```text'
   "$BIN" audit
   echo '```'
   echo
-  echo "## Benchmark Results"
+  echo "## 2. Rootless Proactive memory.reclaim Proof"
   echo
-  for profile in mixed browser ai; do
-    "$BIN" bench --profile "$profile" --size-mb "$SIZE_MB" --rounds "$ROUNDS" --markdown
-    echo
-  done
+  "$BIN" bench-reclaim --profile browser --size-mb "$SIZE_MB" --reclaim-mb 220 --markdown
+  "$BIN" bench-reclaim --profile mixed   --size-mb "$SIZE_MB" --reclaim-mb 220 --markdown --no-header
+  "$BIN" bench-reclaim --profile ai      --size-mb "$SIZE_MB" --reclaim-mb 220 --markdown --no-header
+  echo
+  echo "## 3. Isolated Cgroup v2 Swap Pressure Chamber"
+  echo
+  "$BIN" bench --profile browser --size-mb "$SIZE_MB" --rounds "$ROUNDS" --cgroup-high-mb "$HIGH_MB" --cgroup-max-mb "$MAX_MB" --markdown
+  "$BIN" bench --profile mixed   --size-mb "$SIZE_MB" --rounds "$ROUNDS" --cgroup-high-mb "$HIGH_MB" --cgroup-max-mb "$MAX_MB" --markdown --no-header
+  "$BIN" bench --profile ai      --size-mb "$SIZE_MB" --rounds "$ROUNDS" --cgroup-high-mb "$HIGH_MB" --cgroup-max-mb "$MAX_MB" --markdown --no-header
+  echo
+  echo "## 4. Independent 4 KiB Page Algorithm Shootout"
+  echo
+  "$BIN" bench-algos --profile browser --size-mb 32 --markdown
+  "$BIN" bench-algos --profile mixed   --size-mb 32 --markdown --no-header
+  "$BIN" bench-algos --profile ai      --size-mb 32 --markdown --no-header
 } | tee "$REPORT"
 
 echo "Saved report to: $REPORT"

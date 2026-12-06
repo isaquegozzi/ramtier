@@ -82,6 +82,7 @@ pub struct ZramDeviceState {
     pub supports_recomp: bool,
     pub supports_compressed_writeback: bool,
     pub compressed_writeback_enabled: bool,
+    pub sysfs_writable: bool,
     pub backing_dev: Option<String>,
     pub orig_data_size: u64,
     pub compr_data_size: u64,
@@ -197,6 +198,8 @@ pub struct CgroupScope {
     pub has_reclaim_knob: bool,
     pub is_focused: bool,
     pub is_visible_on_active_workspace: bool,
+    pub reclaim_writable: bool,
+    pub idle_secs: Option<u64>,
     pub window_classes: Vec<String>,
     pub min_focus_history_id: Option<i64>,
 }

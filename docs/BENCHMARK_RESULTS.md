@@ -1,0 +1,91 @@
+# Empirical Benchmark Results (Omarchy / Linux 7.3.6)
+
+All measurements below were collected **live and rootlessly** on a real Omarchy desktop using `ramtier v0.2.0` inside isolated `systemd --user` cgroup v2 scopes so host desktop sessions remained completely unaffected.
+
+## Test Hardware & OS Baseline
+
+- **Host:** AMD Ryzen 5 5600G (12 threads), 16 GiB RAM (`15.47 GiB` MemTotal)
+- **Kernel:** `Linux 7.3.6-11-omarchy` (MGLRU `0x0007`, `CONFIG_ZRAM_MULTI_COMP=y`, `CONFIG_ZRAM_WRITEBACK=y`, `CONFIG_DAMON=y`)
+- **Active Swap Hierarchy:**
+  - `/dev/zram0`: `7.74 GiB`, `lzo-rle`, `pri=100`, `backing_dev=none`, `recomp_algorithm=<empty>`
+  - `/swap/swapfile`: `15.48 GiB`, `pri=0`
+  - `zswap`: `N` (disabled by `/etc/tmpfiles.d/omarchy-zswap.conf`)
+  - `vm.swappiness=1`, `vm.page-cluster=0`, `vm.watermark_scale_factor=125`
+
+---
+
+## Experiment 1: Rootless Proactive `cgroup v2 memory.reclaim`
+
+**Method:** Spawn an isolated `256 MiB` background app scope (`systemd-run --user --scope`), write `220 MiB` to its user-owned `memory.reclaim` (zero root required), measure exact DRAM freed vs. `/dev/zram0` physical footprint, then wake the app and touch all `256 MiB` back into RAM.
+
+```bash
+ramtier bench-reclaim --profile browser --size-mb 256 --reclaim-mb 220 --markdown
+ramtier bench-reclaim --profile mixed   --size-mb 256 --reclaim-mb 220 --markdown --no-header
+ramtier bench-reclaim --profile ai      --size-mb 256 --reclaim-mb 220 --markdown --no-header
+```
+
+| Profile | Workload | Scope Reclaimed | ZRAM Compr Δ | Ratio (`lzo-rle`) | Huge Pages Δ | Net DRAM Freed | Reclaim (ms) | Full Wake-up (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `browser` | 256 MiB | 220.0 MiB | +125.3 MiB | 1.79:1 | +1 | **+94.7 MiB** | 608.9 | 318.5 |
+| `mixed` | 256 MiB | 220.9 MiB | +127.8 MiB | 1.74:1 | +14,074 (~55 MiB) | **+93.0 MiB** | 531.0 | 289.5 |
+| `ai-local` | 256 MiB | 220.0 MiB | +219.9 MiB | 1.00:1 | +56,294 (~220 MiB) | **+112.0 KiB** | 350.8 | 264.1 |
+
+### Key Findings
+1. **Rootless Tier-1 proactive reclaim works cleanly today on Omarchy:** Reclaiming `220 MiB` from a background browser scope freed **+94.7 MiB of physical DRAM** in `0.6s`, and faulting all `256 MiB` back on focus took only **`318.5 ms`**.
+2. **Incompressible workloads (`ai-local`) yield 0% net RAM gain in backing-less ZRAM:** Pushing `220 MiB` of high-entropy AI/media buffers into ZRAM created **+56,294 `huge_pages`** (`1.00:1`), burning `350.8 ms` of CPU to free only `112 KiB`. Without `backing_dev` (`compressed_writeback=1`) or `zswap`, incompressible pages must be avoided or written back to disk.
+
+---
+
+## Experiment 2: Isolated Cgroup v2 Swap Pressure Chamber
+
+**Method:** Confine a `256 MiB` active working set inside `MemoryHigh=96M, MemoryMax=128M` (`systemd-run --user --scope`), forcing >200k real kernel swap-outs and swap-ins through `/dev/zram0 [lzo-rle]` across 2 rounds, compared against an unconstrained baseline.
+
+```bash
+ramtier bench --profile <profile> --size-mb 256 --rounds 2 --cgroup-high-mb 96 --cgroup-max-mb 128 --markdown
+```
+
+| Profile | Chamber | Fill (MiB/s) | Seq 1MiB p95 (µs) | Rand 64p p95 (µs) | `pswpout` | `pswpin` | ZRAM Orig Δ | ZRAM Mem Δ | Huge Pages Δ | PSI Some (+µs) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `browser` | `none` | 658.3 | 9.2 | 4.4 | 0 | 0 | +0 B | +0 B | +0 | 0 |
+| `browser` | **`high=96M`** | 301.1 | **4,778.0** | **1,424.1** | 247,765 | 206,189 | +162.4 MiB | +94.6 MiB | +1 | +399,466 |
+| `mixed` | `none` | 933.8 | 8.6 | 2.2 | 0 | 0 | +0 B | +0 B | +0 | 0 |
+| `mixed` | **`high=96M`** | 355.8 | **4,440.0** | **1,203.0** | 250,061 | 208,466 | +162.5 MiB | +96.0 MiB | +10,406 | +331,076 |
+| `ai-local` | `none` | 1,616.7 | 15.1 | 2.3 | 0 | 0 | +0 B | +0 B | +0 | 0 |
+| `ai-local` | **`high=96M`** | 531.5 | **3,633.1** | **973.9** | 250,860 | 209,166 | +162.9 MiB | **+162.8 MiB** | **+41,665** | +298,691 |
+
+### Key Findings
+- Under real ZRAM swap thrashing (`lzo-rle`), 1 MiB sequential touch p95 rises from ~`9 µs` (DRAM) to `3.6–4.8 ms` — still vastly faster than NVMe/SSD swap, but confirming why **hot/focused windows must stay in Tier 0 (uncompressed DRAM)** while only idle background scopes move to Tier 1/2.
+- The `mixed` profile achieved `1.69:1` effective density in live kernel ZRAM (`+162.5 MiB` stored in `+96.0 MiB`), closely matching Omarchy's documented `1.6–1.9:1` expectation for `lzo-rle`.
+
+---
+
+## Experiment 3: Strict Independent 4 KiB Page Algorithm Shootout
+
+**Method:** Measure both **strict independent 4 KiB page compression** (zero cross-page history, matching exact kernel ZRAM 4 KiB page semantics) and streaming throughput on `32 MiB` of generated workload pages.
+
+```bash
+ramtier bench-algos --profile browser --size-mb 32 --markdown
+ramtier bench-algos --profile mixed   --size-mb 32 --markdown --no-header
+ramtier bench-algos --profile ai      --size-mb 32 --markdown --no-header
+```
+
+| Profile | Algorithm | 4 KiB Indep. Ratio | Stream Ratio | Compress (MiB/s) | Decompress (MiB/s) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `browser` | `lzo (lzop -1)` | **1.78:1** | 2.23:1 | 486.2 | 471.5 |
+| `browser` | `lz4 -1` | **1.81:1** | 2.18:1 | 493.2 | 564.3 |
+| `browser` | **`zstd -1`** | **2.97:1** | 4.32:1 | **848.4** | **802.4** |
+| `browser` | `zstd -3` | **2.97:1** | 4.04:1 | 346.0 | 718.2 |
+| `browser` | `zstd -6` | **2.97:1** | 3.85:1 | 134.3 | 675.8 |
+| `mixed` | `lzo (lzop -1)` | **1.76:1** | 1.90:1 | 586.4 | 557.5 |
+| `mixed` | `lz4 -1` | **1.75:1** | 1.89:1 | 428.9 | 600.4 |
+| `mixed` | **`zstd -1`** | **2.36:1** | 2.36:1 | **783.4** | **765.7** |
+| `mixed` | `zstd -3` | **2.36:1** | 2.54:1 | 370.3 | 705.5 |
+| `mixed` | `zstd -6` | **2.36:1** | 2.51:1 | 173.0 | 708.4 |
+| `ai-local` | `lzo (lzop -1)` | **1.02:1** | 1.01:1 | 712.0 | 648.5 |
+| `ai-local` | `lz4 -1` | **1.03:1** | 1.03:1 | 347.2 | 542.6 |
+| `ai-local` | `zstd -1` | **1.03:1** | 1.03:1 | 570.4 | 860.2 |
+
+### Headline Discovery: `zstd(level=1)` is Pareto-Optimal for 4 KiB ZRAM Recompression
+1. Our unbiased 4 KiB independent `lzop -1` ratios (`1.78:1` browser, `1.76:1` mixed) match the live Linux `7.3.6` kernel `lzo-rle` ZRAM measurements (`1.79:1` browser, `1.74:1` mixed) within **1%**.
+2. Switching idle 4 KiB pages from `lzo-rle` to **`zstd(level=1)`** shrinks compressed RAM usage by **-40.1%** on browser heaps (`1.78:1 → 2.97:1`) and **-25.4%** on mixed desktop workloads (`1.76:1 → 2.36:1`).
+3. On 4 KiB independent pages, `zstd -3` and `zstd -6` yield **zero additional compression ratio over `zstd -1`** while costing **2.1× to 6.3× more CPU time**. Therefore, **2-stage ZRAM (`lzo-rle` primary + `zstd(level=1)` idle recompression)** is the clear Pareto-optimal configuration for modern Omarchy kernels.

@@ -1,16 +1,94 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::json::parse_json;
 use crate::model::{HyprWindow, HyprlandState};
 
+/// Live event-driven Hyprland focus tracker connected to `.socket2.sock`.
+/// Tracks exact per-PID last-focused timestamps so the daemon can distinguish
+/// recently alt-tabbed windows from genuinely idle background scopes.
+#[derive(Clone, Default)]
+pub struct HyprlandFocusTracker {
+    last_focused_by_pid: Arc<Mutex<HashMap<u32, Instant>>>,
+    started_at: Option<Instant>,
+}
+
+impl HyprlandFocusTracker {
+    pub fn spawn() -> Self {
+        let tracker = Self {
+            last_focused_by_pid: Arc::new(Mutex::new(HashMap::new())),
+            started_at: Some(Instant::now()),
+        };
+
+        let map = Arc::clone(&tracker.last_focused_by_pid);
+        thread::spawn(move || {
+            loop {
+                if let Some((req_sock, ev_sock)) = find_socket_paths() {
+                    // Seed current active window on connect.
+                    record_active_pid(&req_sock, &map);
+
+                    if let Ok(stream) = UnixStream::connect(&ev_sock) {
+                        let reader = BufReader::new(stream);
+                        for line in reader.lines() {
+                            let Ok(ev) = line else { break };
+                            if ev.starts_with("activewindowv2>>")
+                                || ev.starts_with("activewindow>>")
+                                || ev.starts_with("workspacev2>>")
+                                || ev.starts_with("focusedmon>>")
+                            {
+                                record_active_pid(&req_sock, &map);
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        tracker
+    }
+
+    pub fn idle_secs_for_pids(&self, pids: &[u32], now: Instant) -> Option<u64> {
+        let guard = self.last_focused_by_pid.lock().ok()?;
+        let mut newest: Option<Instant> = None;
+        for pid in pids {
+            if let Some(&ts) = guard.get(pid) {
+                newest = Some(match newest {
+                    Some(cur) => cur.max(ts),
+                    None => ts,
+                });
+            }
+        }
+        if let Some(ts) = newest {
+            Some(now.saturating_duration_since(ts).as_secs())
+        } else {
+            // Never focused since daemon started: idle at least as long as tracker uptime.
+            self.started_at
+                .map(|s| now.saturating_duration_since(s).as_secs())
+        }
+    }
+}
+
+fn record_active_pid(req_sock: &PathBuf, map: &Arc<Mutex<HashMap<u32, Instant>>>) {
+    if let Ok(raw) = ipc_request(req_sock, "j/activewindow")
+        && let Ok(val) = parse_json(&raw)
+        && let Some(pid) = val.get("pid").and_then(|v| v.as_i64())
+        && pid > 0
+        && let Ok(mut guard) = map.lock()
+    {
+        guard.insert(pid as u32, Instant::now());
+    }
+}
+
 pub fn query_hyprland() -> Option<HyprlandState> {
-    let sock = find_socket_path()?;
+    let (sock, _) = find_socket_paths()?;
 
     let mut state = HyprlandState::default();
 
@@ -83,22 +161,21 @@ pub fn query_hyprland() -> Option<HyprlandState> {
     Some(state)
 }
 
-fn find_socket_path() -> Option<PathBuf> {
+fn find_socket_paths() -> Option<(PathBuf, PathBuf)> {
     if let Ok(sig) = env::var("HYPRLAND_INSTANCE_SIGNATURE")
         && !sig.is_empty()
     {
         if let Ok(runtime) = env::var("XDG_RUNTIME_DIR") {
-            let p = PathBuf::from(runtime)
-                .join("hypr")
-                .join(&sig)
-                .join(".socket.sock");
-            if p.exists() {
-                return Some(p);
+            let dir = PathBuf::from(runtime).join("hypr").join(&sig);
+            let s1 = dir.join(".socket.sock");
+            if s1.exists() {
+                return Some((s1, dir.join(".socket2.sock")));
             }
         }
-        let fallback = PathBuf::from("/tmp/hypr").join(&sig).join(".socket.sock");
-        if fallback.exists() {
-            return Some(fallback);
+        let dir = PathBuf::from("/tmp/hypr").join(&sig);
+        let s1 = dir.join(".socket.sock");
+        if s1.exists() {
+            return Some((s1, dir.join(".socket2.sock")));
         }
     }
 
@@ -110,9 +187,10 @@ fn find_socket_path() -> Option<PathBuf> {
             continue;
         };
         for inst in instances.flatten() {
-            let sock = inst.path().join(".socket.sock");
-            if sock.exists() {
-                return Some(sock);
+            let dir = inst.path();
+            let s1 = dir.join(".socket.sock");
+            if s1.exists() {
+                return Some((s1, dir.join(".socket2.sock")));
             }
         }
     }

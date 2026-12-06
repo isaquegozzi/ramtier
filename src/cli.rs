@@ -1,4 +1,4 @@
-use crate::bench::BenchResult;
+use crate::bench::{AlgoBenchRow, BenchResult, ReclaimBenchResult};
 use crate::json::json_escape;
 use crate::model::{ActionOutcome, AuditFinding, SystemMemorySnapshot, TierAction};
 
@@ -102,7 +102,7 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
         println!("\n-- ZRAM Compression Tiers --");
         for z in &snap.zram_devices {
             println!(
-                "  {} [{}] size={} | orig={} -> compr={} (ratio {:.2}:1, eff {:.2}:1) | mem_used={} (frag {:.1}%)",
+                "  {} [{}] size={} | orig={} -> compr={} (ratio {:.2}:1, eff {:.2}:1) | mem_used={} (frag {:.1}%, writable={})",
                 z.name,
                 z.active_algorithm,
                 fmt_bytes(z.disksize),
@@ -111,7 +111,8 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
                 z.compression_ratio(),
                 z.effective_ratio(),
                 fmt_bytes(z.mem_used_total),
-                z.fragmentation_pct()
+                z.fragmentation_pct(),
+                yes_no(z.sysfs_writable)
             );
             println!(
                 "    recomp={} (kernel={}) | backing_dev={} | compressed_writeback={} (kernel={})",
@@ -149,7 +150,11 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
     }
 
     if !snap.scopes.is_empty() {
-        println!("\n-- Top User App Scopes (cgroup v2 app.slice) --");
+        let writable_cnt = snap.scopes.iter().filter(|s| s.reclaim_writable).count();
+        println!(
+            "\n-- Top User App Scopes (cgroup v2 app.slice, {writable_cnt}/{} reclaim-writable) --",
+            snap.scopes.len()
+        );
         for s in snap.scopes.iter().take(8) {
             let tag = if s.is_focused {
                 "FOCUSED"
@@ -164,9 +169,9 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
                 format!(" ({})", s.window_classes.join(","))
             };
             println!(
-                "  [{:<7}] {:<40} mem={:>9} anon={:>9} file={:>9} swap={:>9} pids={:<3}{}",
+                "  [{:<7}] {:<38} mem={:>9} anon={:>9} file={:>9} swap={:>9} pids={:<3}{}",
                 tag,
-                truncate(&s.name, 40),
+                truncate(&s.name, 38),
                 fmt_bytes(s.memory_current),
                 fmt_bytes(s.anon_bytes),
                 fmt_bytes(s.file_bytes),
@@ -189,11 +194,11 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
     }
 }
 
-pub fn print_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) {
+pub fn format_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) -> String {
     let mut zram_items = Vec::new();
     for z in &snap.zram_devices {
         zram_items.push(format!(
-            "{{\"name\":{},\"algorithm\":{},\"disksize\":{},\"orig_data_size\":{},\"compr_data_size\":{},\"mem_used_total\":{},\"compression_ratio\":{:.3},\"fragmentation_pct\":{:.2},\"huge_pages\":{},\"huge_pages_bytes\":{},\"supports_recomp\":{},\"recomp_configured\":{},\"supports_compressed_writeback\":{},\"compressed_writeback_enabled\":{},\"backing_dev\":{}}}",
+            "{{\"name\":{},\"algorithm\":{},\"disksize\":{},\"orig_data_size\":{},\"compr_data_size\":{},\"mem_used_total\":{},\"compression_ratio\":{:.3},\"effective_ratio\":{:.3},\"fragmentation_pct\":{:.2},\"huge_pages\":{},\"huge_pages_bytes\":{},\"supports_recomp\":{},\"recomp_configured\":{},\"supports_compressed_writeback\":{},\"compressed_writeback_enabled\":{},\"sysfs_writable\":{},\"backing_dev\":{}}}",
             json_escape(&z.name),
             json_escape(&z.active_algorithm),
             z.disksize,
@@ -201,6 +206,7 @@ pub fn print_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) 
             z.compr_data_size,
             z.mem_used_total,
             z.compression_ratio(),
+            z.effective_ratio(),
             z.fragmentation_pct(),
             z.huge_pages,
             z.huge_pages_bytes(snap.page_size),
@@ -208,10 +214,31 @@ pub fn print_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) 
             !z.recomp_algorithms.is_empty(),
             z.supports_compressed_writeback,
             z.compressed_writeback_enabled,
+            z.sysfs_writable,
             z.backing_dev
                 .as_deref()
                 .map(json_escape)
                 .unwrap_or_else(|| "null".to_string())
+        ));
+    }
+
+    let mut scope_items = Vec::new();
+    for s in snap.scopes.iter().take(5) {
+        let state = if s.is_focused {
+            "focused"
+        } else if s.is_visible_on_active_workspace {
+            "visible"
+        } else {
+            "bg"
+        };
+        scope_items.push(format!(
+            "{{\"name\":{},\"state\":{},\"mem_bytes\":{},\"anon_bytes\":{},\"swap_bytes\":{},\"reclaim_writable\":{}}}",
+            json_escape(&s.name),
+            json_escape(state),
+            s.memory_current,
+            s.anon_bytes,
+            s.swap_current,
+            s.reclaim_writable
         ));
     }
 
@@ -227,13 +254,23 @@ pub fn print_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) 
         ));
     }
 
-    println!(
-        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"hyprland_connected\":{},\"zram\":[{}],\"findings\":[{}]}}",
+    let rootless_reclaim_scopes = snap.scopes.iter().filter(|s| s.reclaim_writable).count();
+    let active_window = snap
+        .hyprland
+        .as_ref()
+        .and_then(|h| h.active_window_class.as_deref())
+        .map(json_escape)
+        .unwrap_or_else(|| "null".to_string());
+
+    format!(
+        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_used\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"cached_bytes\":{},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"hyprland_connected\":{},\"active_window\":{},\"rootless_reclaim_scopes\":{},\"zram\":[{}],\"top_scopes\":[{}],\"findings\":[{}]}}",
         json_escape(&snap.os_name),
         json_escape(&snap.kernel_release),
         snap.mem_total,
+        snap.mem_used(),
         snap.mem_available,
         snap.mem_used_pct(),
+        snap.cached,
         snap.swap_total,
         snap.swap_used(),
         snap.total_zram_saved_bytes(),
@@ -243,9 +280,16 @@ pub fn print_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) 
         snap.mglru_mask.unwrap_or(0) != 0,
         snap.damon_available,
         snap.hyprland.is_some(),
+        active_window,
+        rootless_reclaim_scopes,
         zram_items.join(","),
+        scope_items.join(","),
         finding_items.join(",")
-    );
+    )
+}
+
+pub fn print_audit_json(snap: &SystemMemorySnapshot, findings: &[AuditFinding]) {
+    println!("{}", format_audit_json(snap, findings));
 }
 
 pub fn print_outcomes(outcomes: &[ActionOutcome], dry_run: bool) {
@@ -327,6 +371,14 @@ pub fn print_bench_human(r: &BenchResult) {
         r.rounds,
         r.est_entropy_bits_per_byte
     );
+    if let Some(high) = r.cgroup_high_mb {
+        println!(
+            "Chamber       : MemoryHigh={} MiB | cgroup mem={} | cgroup swap={}",
+            high,
+            fmt_bytes(r.cgroup_mem_peak_bytes),
+            fmt_bytes(r.cgroup_swap_bytes)
+        );
+    }
     println!(
         "System        : kernel={} | zram_alg={} | zswap={} | swappiness={}",
         r.kernel_release,
@@ -356,40 +408,57 @@ pub fn print_bench_human(r: &BenchResult) {
         r.pgmajfault_delta
     );
     println!(
-        "ZRAM Delta    : orig={} | compr={} | huge_pages={:+} | ratio_after={:.2}:1",
+        "ZRAM Delta    : orig={} | compr={} | mem_used={} | huge_pages={:+} | ratio_after={:.2}:1",
         fmt_signed_bytes(r.zram_orig_delta_bytes),
         fmt_signed_bytes(r.zram_compr_delta_bytes),
+        fmt_signed_bytes(r.zram_mem_delta_bytes),
         r.zram_huge_pages_delta,
         r.zram_ratio_after
     );
 }
 
-pub fn print_bench_markdown(r: &BenchResult) {
+pub fn print_bench_markdown(r: &BenchResult, no_header: bool) {
+    if !no_header {
+        println!(
+            "| Profile | Size | Chamber | ZRAM Alg | Fill (MiB/s) | Seq p95 (us) | Rand p95 (us) | pswpout | pswpin | ZRAM Orig Δ | ZRAM Mem Δ | Huge Δ | PSI Some (+us) |"
+        );
+        println!(
+            "| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        );
+    }
+    let chamber = r
+        .cgroup_high_mb
+        .map(|h| format!("high={h}M"))
+        .unwrap_or_else(|| "none".to_string());
     println!(
-        "| Profile | Size | ZRAM Alg | Zswap | Fill (MiB/s) | Seq p95 (us) | Rand p95 (us) | PSI Some (+us) | Direct Steal | ZRAM Ratio |"
-    );
-    println!("| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
-    println!(
-        "| `{}` | {} MiB | `{}` | {} | {:.1} | {:.1} | {:.1} | {} | {} | {:.2}:1 |",
+        "| `{}` | {} MiB | `{}` | `{}` | {:.1} | {:.1} | {:.1} | {} | {} | {} | {} | {:+} | {} |",
         r.profile.as_str(),
         r.size_mb,
+        chamber,
         r.active_zram_alg,
-        if r.zswap_enabled { "ON" } else { "off" },
         r.fill_throughput_mib_s,
         r.seq_p95_us,
         r.rand_p95_us,
-        r.psi_some_delta_us,
-        r.pgsteal_direct_delta,
-        r.zram_ratio_after
+        r.pswpout_delta,
+        r.pswpin_delta,
+        fmt_signed_bytes(r.zram_orig_delta_bytes),
+        fmt_signed_bytes(r.zram_mem_delta_bytes),
+        r.zram_huge_pages_delta,
+        r.psi_some_delta_us
     );
 }
 
 pub fn print_bench_json(r: &BenchResult) {
     println!(
-        "{{\"profile\":{},\"size_mb\":{},\"rounds\":{},\"kernel\":{},\"zram_alg\":{},\"zswap_enabled\":{},\"entropy_bits_per_byte\":{:.3},\"fill_mib_s\":{:.2},\"seq_p50_us\":{:.2},\"seq_p95_us\":{:.2},\"seq_p99_us\":{:.2},\"rand_p50_us\":{:.2},\"rand_p95_us\":{:.2},\"rand_p99_us\":{:.2},\"psi_some_delta_us\":{},\"psi_full_delta_us\":{},\"pswpin_delta\":{},\"pswpout_delta\":{},\"pgsteal_direct_delta\":{},\"zram_orig_delta_bytes\":{},\"zram_compr_delta_bytes\":{},\"zram_huge_pages_delta\":{},\"zram_ratio_after\":{:.3}}}",
+        "{{\"profile\":{},\"size_mb\":{},\"rounds\":{},\"cgroup_high_mb\":{},\"cgroup_mem_bytes\":{},\"cgroup_swap_bytes\":{},\"kernel\":{},\"zram_alg\":{},\"zswap_enabled\":{},\"entropy_bits_per_byte\":{:.3},\"fill_mib_s\":{:.2},\"seq_p50_us\":{:.2},\"seq_p95_us\":{:.2},\"seq_p99_us\":{:.2},\"rand_p50_us\":{:.2},\"rand_p95_us\":{:.2},\"rand_p99_us\":{:.2},\"psi_some_delta_us\":{},\"psi_full_delta_us\":{},\"pswpin_delta\":{},\"pswpout_delta\":{},\"pgsteal_direct_delta\":{},\"zram_orig_delta_bytes\":{},\"zram_compr_delta_bytes\":{},\"zram_mem_delta_bytes\":{},\"zram_huge_pages_delta\":{},\"zram_ratio_after\":{:.3}}}",
         json_escape(r.profile.as_str()),
         r.size_mb,
         r.rounds,
+        r.cgroup_high_mb
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_string()),
+        r.cgroup_mem_peak_bytes,
+        r.cgroup_swap_bytes,
         json_escape(&r.kernel_release),
         json_escape(&r.active_zram_alg),
         r.zswap_enabled,
@@ -408,9 +477,103 @@ pub fn print_bench_json(r: &BenchResult) {
         r.pgsteal_direct_delta,
         r.zram_orig_delta_bytes,
         r.zram_compr_delta_bytes,
+        r.zram_mem_delta_bytes,
         r.zram_huge_pages_delta,
         r.zram_ratio_after
     );
+}
+
+pub fn print_reclaim_bench_human(r: &ReclaimBenchResult) {
+    println!("=== ramtier rootless proactive memory.reclaim benchmark ===");
+    println!(
+        "Profile           : {} | Workload: {} MiB | Requested reclaim: {} MiB | ZRAM: {}",
+        r.profile.as_str(),
+        r.size_mb,
+        r.requested_reclaim_mb,
+        r.active_zram_alg
+    );
+    println!(
+        "Scope RAM Before  : {} -> After: {} (Reclaimed: {})",
+        fmt_bytes(r.scope_ram_before),
+        fmt_bytes(r.scope_ram_after),
+        fmt_bytes(r.ram_reclaimed_from_scope())
+    );
+    println!(
+        "Scope Swap After  : {} | ZRAM orig Δ={} -> compr Δ={} (ratio {:.2}:1, mem_used Δ={}, huge_pages={:+})",
+        fmt_bytes(r.scope_swap_after),
+        fmt_signed_bytes(r.zram_orig_delta),
+        fmt_signed_bytes(r.zram_compr_delta),
+        r.delta_compression_ratio(),
+        fmt_signed_bytes(r.zram_mem_delta),
+        r.zram_huge_delta
+    );
+    println!(
+        "Net Host DRAM Won : {} (reclaim took {:.1} ms)",
+        fmt_signed_bytes(r.net_host_dram_freed()),
+        r.reclaim_duration_ms
+    );
+    println!(
+        "App Wake-up Cost  : {:.1} ms ({:.1} MiB/s full working-set touch)",
+        r.wakeup_duration_ms, r.wakeup_throughput_mib_s
+    );
+}
+
+pub fn print_reclaim_bench_markdown(r: &ReclaimBenchResult, no_header: bool) {
+    if !no_header {
+        println!(
+            "| Profile | Workload | Scope Reclaimed | ZRAM Compr Δ | Ratio | Huge Pages Δ | Net DRAM Freed | Reclaim (ms) | Wake-up (ms) |"
+        );
+        println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    }
+    println!(
+        "| `{}` | {} MiB | {} | {} | {:.2}:1 | {:+} | **{}** | {:.1} | {:.1} |",
+        r.profile.as_str(),
+        r.size_mb,
+        fmt_bytes(r.ram_reclaimed_from_scope()),
+        fmt_signed_bytes(r.zram_mem_delta),
+        r.delta_compression_ratio(),
+        r.zram_huge_delta,
+        fmt_signed_bytes(r.net_host_dram_freed()),
+        r.reclaim_duration_ms,
+        r.wakeup_duration_ms
+    );
+}
+
+pub fn print_algo_shootout(rows: &[AlgoBenchRow], as_markdown: bool, no_header: bool) {
+    if as_markdown {
+        if !no_header {
+            println!("| Profile | Algorithm | 4 KiB Indep. Ratio | Stream Ratio | Raw | Stream Compr | Compress (MiB/s) | Decompress (MiB/s) |");
+            println!("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+        }
+        for row in rows {
+            println!(
+                "| `{}` | `{}` | **{:.2}:1** | {:.2}:1 | {} | {} | {:.1} | {:.1} |",
+                row.profile.as_str(),
+                row.algorithm,
+                row.page4k_ratio,
+                row.stream_ratio,
+                fmt_bytes(row.raw_bytes as u64),
+                fmt_bytes(row.compressed_bytes as u64),
+                row.compress_mib_s,
+                row.decompress_mib_s
+            );
+        }
+    } else {
+        println!("=== ramtier independent 4 KiB page & stream algorithm shootout ===");
+        for row in rows {
+            println!(
+                "  {:<8} {:<15} 4K-indep {:>5.2}:1 | stream {:>5.2}:1 ({:>8} -> {:>8}) | comp {:>7.1} MiB/s | decomp {:>7.1} MiB/s",
+                row.profile.as_str(),
+                row.algorithm,
+                row.page4k_ratio,
+                row.stream_ratio,
+                fmt_bytes(row.raw_bytes as u64),
+                fmt_bytes(row.compressed_bytes as u64),
+                row.compress_mib_s,
+                row.decompress_mib_s
+            );
+        }
+    }
 }
 
 fn opt_u32(v: Option<u32>) -> String {

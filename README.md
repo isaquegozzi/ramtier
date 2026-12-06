@@ -1,56 +1,61 @@
 # ramtier
 
-**Proactive tiered RAM compression, cgroup reclaim orchestration, and reproducible memory benchmarking for Linux desktops** — built first for [Omarchy](https://github.com/omacom/omarchy) / Arch Linux, with an OS-agnostic core designed to extend cleanly to other Linux desktops and operating systems.
+**Proactive tiered RAM compression, rootless cgroup v2 reclaim orchestration, and reproducible memory benchmarking for Linux desktops** — built first for [Omarchy](https://github.com/omacom/omarchy) / Arch Linux, with a zero-dependency Rust core (~570 KiB binary, ~2 MiB RSS) and a pluggable `MemoryPlatform` trait ready for other desktops and operating systems (FreeBSD / Redox OS).
 
-## Why `ramtier`?
+## Headline Empirical Results (`Linux 7.3.6-11-omarchy`, 16 GiB RAM)
 
-Modern Linux kernels (6.12–7.3+) already ship powerful memory-compression primitives:
-- **`zram`** multi-stage recompression (`recomp_algorithm`, `recompress`) and **`compressed_writeback`**,
-- **`zswap`** with `zsmalloc`, shrinker, large-folio/mTHP support, and lock-free synchronous decompression,
-- **MGLRU** (`lru_gen`), **DAMON** (`DAMON_RECLAIM`), **PSI** (`/proc/pressure/memory`), and **cgroup v2 `memory.reclaim`**.
+All results were measured **live and rootlessly** inside isolated `systemd --user` cgroup v2 chambers (see full data in [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md)):
 
-Yet desktop Linux distributions rarely orchestrate these primitives together. Between *"plenty of free RAM"* and *"OOM daemon killed your browser"*, cold pages stay trapped in fast ZRAM (causing LRU inversion against disk swapfiles), incompressible pages bloat compressed pools, and background apps are never proactively folded into compressed tiers before pressure spikes.
+| Experiment | Key Measured Result |
+| :--- | :--- |
+| **Rootless Proactive `memory.reclaim`** (`256 MiB` background `browser` scope) | Reclaimed `220 MiB` → freed **+94.7 MiB net physical DRAM** in `0.6s`; full 256 MiB wake-up took only **`318.5 ms`** (zero root required). |
+| **Incompressible Workload Reality (`ai-local`)** | Reclaiming `220 MiB` of high-entropy AI/media buffers produced **+56,294 `huge_pages`** (`1.00:1`), freeing only **`112 KiB`** — proving empirically why incompressible pages must be avoided or evicted via `compressed_writeback` / `zswap`. |
+| **Strict Independent 4 KiB Page Compression** | `lzo`/`lz4` matched live kernel `lzo-rle` (`1.76–1.81:1`), while **`zstd -1`** reached **`2.97:1`** on `browser` (**-40.1% RAM footprint**) and **`2.36:1`** on `mixed` (**-25.4% RAM footprint**). |
+| **Pareto-Optimal Secondary Recompression** | On 4 KiB independent pages, **`zstd(level=1)` matched `zstd -3` and `zstd -6` in ratio** while running **2.1–6.3× faster** — making `lzo-rle` hot + `zstd(level=1)` idle recompression the optimal 2-stage ZRAM setup. |
 
-`ramtier` fills that gap with a **zero-dependency Rust binary** (~2 MiB RSS):
-1. **`ramtier audit`** — Inspects RAM, swap hierarchy, ZRAM (`mm_stat`, `huge_pages`, fragmentation, recompression/writeback capabilities), Zswap, MGLRU, DAMON, PSI, cgroup v2 `app.slice` scopes, and Hyprland window focus to surface concrete architectural bottlenecks.
-2. **`ramtier plan` / `ramtier daemon`** — Computes (default `--dry-run`) or applies (`--apply`) conservative, hysteresis-guarded tiered actions:
-   - Tier 0 (Hot): Active window, `session.slice` (compositor), and clean working set stay untouched.
-   - Tier 1 (Warm): Proactive cgroup v2 `memory.reclaim` on long-idle background scopes before PSI spikes.
-   - Tier 2 (Cold): Background `zram` idle marking and secondary recompression (`lzo-rle`/`lz4` → `zstd`).
-   - Tier 3 (Frozen / Incompressible): `compressed_writeback` of huge/incompressible or aged-out pages to backing storage, plus `zsmalloc` compaction when fragmented.
-3. **`ramtier bench`** — Safe, bounded, reproducible desktop workload benchmark (`browser`, `ai`, `mixed`) measuring p50/p95/p99 touch latency, PSI stall deltas, ZRAM/vmstat deltas, and Markdown tables for upstream discussions.
-4. **`ramtier watch`** — Live low-overhead terminal monitor for memory tiers and top scopes.
+## Features
+
+- **`ramtier audit [--json]`** — Deep architectural audit of RAM, swap hierarchy, ZRAM (`mm_stat`, `recomp_algorithm`, `compressed_writeback`, `huge_pages`, fragmentation), Zswap, MGLRU, DAMON, PSI, Hyprland focus, and user-owned cgroup v2 scopes.
+- **`ramtier stream [--interval SECS]`** — Continuous NDJSON telemetry stream powering the native **Omarchy Quickshell bar plugin** (`contrib/omarchy-plugin/isaque.ramtier`).
+- **`ramtier plan` / `ramtier daemon`** — Event-driven Hyprland `.socket2.sock` focus tracker + four-tier proactive policy with hysteresis, cooldowns, incompressible backoff, and `--user-only` rootless mode (`--dry-run` by default; `--apply` to execute).
+- **`ramtier profile`** — Generates tailored drop-in configs (`zram-2stage`, `zram-low-memory`, `zswap-disk`, `user-daemon`) based on live hardware telemetry.
+- **`ramtier bench`** — Safe desktop memory benchmark supporting `--cgroup-high-mb` / `--cgroup-max-mb` isolated swap pressure chambers via `systemd-run --user --scope`.
+- **`ramtier bench-reclaim`** — Live rootless A/B proof of proactive `cgroup v2 memory.reclaim` DRAM savings & wake-up latency.
+- **`ramtier bench-algos`** — Strict independent 4 KiB page & streaming compressor comparison (`lzop`, `lz4`, `zstd -1/-3/-6`).
+- **`ramtier watch`** — Live terminal monitor.
 
 ## Quick Start
 
 ```bash
 cargo build --release
 
-# 1. Read-only system audit (safe, no root required)
+# 1. Read-only system audit (no root required)
 ./target/release/ramtier audit
 
-# 2. JSON output (great for Omarchy / Quickshell bar widgets)
-./target/release/ramtier audit --json
+# 2. Preview proactive tiered actions safely
+./target/release/ramtier plan --dry-run
 
-# 3. Preview what the proactive policy would do right now (dry-run by default)
-./target/release/ramtier plan
+# 3. Run the live rootless memory.reclaim proof-of-concept
+./target/release/ramtier bench-reclaim --profile browser --size-mb 256 --reclaim-mb 220
 
-# 4. Run a safe userspace memory workload benchmark
-./target/release/ramtier bench --profile mixed --size-mb 256 --rounds 3
+# 4. Run an isolated cgroup v2 swap pressure chamber safely
+./target/release/ramtier bench --profile mixed --size-mb 256 --rounds 2 --cgroup-high-mb 96 --cgroup-max-mb 128
 
-# 5. Live terminal monitor
-./target/release/ramtier watch --interval 2
+# 5. Compare independent 4 KiB page compression algorithms
+./target/release/ramtier bench-algos --profile browser --size-mb 32
+
+# 6. Generate tailored drop-in configs for your machine
+./target/release/ramtier profile --mode auto
 ```
 
-## Safety Guarantees
+## Omarchy Shell Bar Widget
 
-- **Observe-first:** `plan` and `daemon` default to `--dry-run`. Mutating sysfs/cgroup writes only run when `--apply` is explicitly passed.
-- **Compositor protection:** `session.slice` and the currently focused Hyprland window's cgroup are structurally excluded from proactive reclaim.
-- **Anti-thrashing guards:** Per-scope cooldowns, bounded reclaim slices, and PSI upper cutoffs prevent `ramtier` from competing with foreground reclaim bursts.
+A native theme-following, i18n-enabled (`en` + `pt-BR`) Quickshell bar widget lives in [`contrib/omarchy-plugin/isaque.ramtier/`](contrib/omarchy-plugin/isaque.ramtier/). It runs a single `ramtier stream` process to display live ZRAM savings, compression ratio, PSI pressure, and a detailed popup card with top scopes and architectural findings.
 
-## Project Layout
+## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Tiered memory model, Linux kernel interfaces, and portability plan (FreeBSD / Redox OS).
-- [`docs/OMARCHY_BENCHMARK_PLAN.md`](docs/OMARCHY_BENCHMARK_PLAN.md) — Controlled A/B/C experiment matrix for `omacom/omarchy` discussions.
-- [`contrib/omarchy/`](contrib/omarchy/) — Reference drop-in configs (`zram-generator` multi-comp & hardened `systemd` unit).
-- [`scripts/bench-omarchy-matrix.sh`](scripts/bench-omarchy-matrix.sh) — Reproducible experiment harness for comparing Omarchy memory profiles.
+- [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md) — Full measured data from `Linux 7.3.6-11-omarchy`.
+- [`docs/OMARCHY_DISCUSSION_DRAFT.md`](docs/OMARCHY_DISCUSSION_DRAFT.md) — Ready-to-post upstream discussion draft for `omacom/omarchy`.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Four-tier memory model and module design.
+- [`docs/CROSS_OS_RFC.md`](docs/CROSS_OS_RFC.md) — Blueprint for Linux `mm/`, FreeBSD, and Redox OS.
+- [`contrib/omarchy/`](contrib/omarchy/) — Reference `zram-generator`, rootless `systemd --user`, and hardened system unit configs.

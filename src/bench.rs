@@ -1,8 +1,15 @@
+use std::env;
+use std::fs;
 use std::hint::black_box;
-use std::time::Instant;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::model::SystemMemorySnapshot;
 use crate::platform::MemoryPlatform;
+use crate::platform::linux::{read_cgroup_usage, read_self_cgroup_memory};
 
 const PAGE_SIZE: usize = 4096;
 const MIB: usize = 1024 * 1024;
@@ -41,6 +48,9 @@ pub struct BenchConfig {
     pub size_mb: usize,
     pub rounds: usize,
     pub unsafe_allow_large: bool,
+    pub cgroup_high_mb: Option<usize>,
+    pub cgroup_max_mb: Option<usize>,
+    pub in_chamber: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +58,9 @@ pub struct BenchResult {
     pub profile: BenchProfile,
     pub size_mb: usize,
     pub rounds: usize,
+    pub cgroup_high_mb: Option<usize>,
+    pub cgroup_mem_peak_bytes: u64,
+    pub cgroup_swap_bytes: u64,
     pub kernel_release: String,
     pub active_zram_alg: String,
     pub zswap_enabled: bool,
@@ -69,8 +82,68 @@ pub struct BenchResult {
     pub pgmajfault_delta: u64,
     pub zram_orig_delta_bytes: i64,
     pub zram_compr_delta_bytes: i64,
+    pub zram_mem_delta_bytes: i64,
     pub zram_huge_pages_delta: i64,
     pub zram_ratio_after: f64,
+}
+
+/// If `--cgroup-high-mb` was specified (and we aren't already inside the chamber),
+/// spawn ourselves inside an isolated `systemd-run --user --scope` cgroup v2 pressure chamber.
+pub fn maybe_run_in_cgroup_chamber(
+    cfg: &BenchConfig,
+    extra_output_flags: &[&str],
+) -> Option<Result<(), String>> {
+    let high_mb = cfg.cgroup_high_mb?;
+    if cfg.in_chamber {
+        return None;
+    }
+    let max_mb = cfg.cgroup_max_mb.unwrap_or((high_mb * 4 / 3).max(high_mb + 32));
+    let swap_max_mb = (cfg.size_mb * 2).max(512);
+    let exe = match env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return Some(Err(format!("cannot locate current executable: {e}"))),
+    };
+
+    let mut cmd = Command::new("systemd-run");
+    cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        &format!("MemoryHigh={high_mb}M"),
+        "-p",
+        &format!("MemoryMax={max_mb}M"),
+        "-p",
+        &format!("MemorySwapMax={swap_max_mb}M"),
+    ])
+    .arg(exe)
+    .args([
+        "bench",
+        "--in-chamber",
+        "--profile",
+        cfg.profile.as_str(),
+        "--size-mb",
+        &cfg.size_mb.to_string(),
+        "--rounds",
+        &cfg.rounds.to_string(),
+        "--cgroup-high-mb",
+        &high_mb.to_string(),
+        "--cgroup-max-mb",
+        &max_mb.to_string(),
+    ]);
+
+    if cfg.unsafe_allow_large {
+        cmd.arg("--unsafe-allow-large");
+    }
+    for f in extra_output_flags {
+        cmd.arg(f);
+    }
+
+    match cmd.status() {
+        Ok(st) if st.success() => Some(Ok(())),
+        Ok(st) => Some(Err(format!("cgroup chamber exited with {st}"))),
+        Err(e) => Some(Err(format!("failed to launch systemd-run chamber: {e}"))),
+    }
 }
 
 pub fn run_benchmark(
@@ -92,7 +165,6 @@ pub fn run_benchmark(
     let total_bytes = cfg.size_mb * MIB;
     let num_pages = total_bytes / PAGE_SIZE;
 
-    // 1. Allocate & populate realistic pages.
     let fill_start = Instant::now();
     let mut buffer = vec![0u8; total_bytes];
     let mut rng = XorShift64::new(0x5EED_CAFE_1234_ABCD);
@@ -103,18 +175,14 @@ pub fn run_benchmark(
     }
     let fill_secs = fill_start.elapsed().as_secs_f64().max(1e-6);
     let fill_throughput_mib_s = cfg.size_mb as f64 / fill_secs;
-
-    // Sample Shannon entropy on a deterministic subset of pages so users see compressibility.
     let est_entropy_bits_per_byte = sample_entropy(&buffer, num_pages);
 
-    // 2. Sequential 256-page (1 MiB) stride touch latency across rounds.
     let chunk_pages = 256usize;
     let mut seq_lat_us = Vec::new();
     let mut rand_lat_us = Vec::new();
     let mut checksum = 0u64;
 
     for r in 0..cfg.rounds.max(1) {
-        // Sequential pass (simulates switching back to a cold tab / scanning a working set).
         let mut p = 0usize;
         while p < num_pages {
             let end = (p + chunk_pages).min(num_pages);
@@ -129,7 +197,6 @@ pub fn run_benchmark(
             p = end;
         }
 
-        // Random batch-of-64 page touches (simulates interactive pointer-chasing / UI wakeups).
         let batches = (num_pages / 64).clamp(64, 2048);
         for _ in 0..batches {
             let t = Instant::now();
@@ -144,19 +211,32 @@ pub fn run_benchmark(
     }
     black_box(checksum);
 
+    let (cgroup_mem_peak_bytes, cgroup_swap_bytes) = read_self_cgroup_memory()
+        .map(|(_, m, s)| (m, s))
+        .unwrap_or((0, 0));
+
     let after = platform.snapshot()?;
     drop(buffer);
 
     let (seq_p50_us, seq_p95_us, seq_p99_us) = percentiles(&mut seq_lat_us);
     let (rand_p50_us, rand_p95_us, rand_p99_us) = percentiles(&mut rand_lat_us);
 
-    let (zram_orig_delta, zram_compr_delta, zram_huge_delta, zram_ratio_after, active_zram_alg) =
-        zram_deltas(&before, &after);
+    let (
+        zram_orig_delta,
+        zram_compr_delta,
+        zram_mem_delta,
+        zram_huge_delta,
+        zram_ratio_after,
+        active_zram_alg,
+    ) = zram_deltas(&before, &after);
 
     Ok(BenchResult {
         profile: cfg.profile,
         size_mb: cfg.size_mb,
         rounds: cfg.rounds.max(1),
+        cgroup_high_mb: cfg.cgroup_high_mb,
+        cgroup_mem_peak_bytes,
+        cgroup_swap_bytes,
         kernel_release: after.kernel_release.clone(),
         active_zram_alg,
         zswap_enabled: after.zswap.enabled,
@@ -193,21 +273,356 @@ pub fn run_benchmark(
             .saturating_sub(before.vmstat.pgmajfault),
         zram_orig_delta_bytes: zram_orig_delta,
         zram_compr_delta_bytes: zram_compr_delta,
+        zram_mem_delta_bytes: zram_mem_delta,
         zram_huge_pages_delta: zram_huge_delta,
         zram_ratio_after,
     })
 }
 
+/// Result of a live rootless cgroup v2 `memory.reclaim` proof-of-concept benchmark.
+#[derive(Debug, Clone)]
+pub struct ReclaimBenchResult {
+    pub profile: BenchProfile,
+    pub size_mb: usize,
+    pub requested_reclaim_mb: usize,
+    pub active_zram_alg: String,
+    pub scope_ram_before: u64,
+    pub scope_ram_after: u64,
+    pub scope_swap_after: u64,
+    pub zram_orig_delta: i64,
+    pub zram_compr_delta: i64,
+    pub zram_mem_delta: i64,
+    pub zram_huge_delta: i64,
+    pub reclaim_duration_ms: f64,
+    pub wakeup_duration_ms: f64,
+    pub wakeup_throughput_mib_s: f64,
+}
+
+impl ReclaimBenchResult {
+    pub fn ram_reclaimed_from_scope(&self) -> u64 {
+        self.scope_ram_before.saturating_sub(self.scope_ram_after)
+    }
+
+    pub fn net_host_dram_freed(&self) -> i64 {
+        self.ram_reclaimed_from_scope() as i64 - self.zram_mem_delta.max(0)
+    }
+
+    pub fn delta_compression_ratio(&self) -> f64 {
+        if self.zram_compr_delta <= 0 || self.zram_orig_delta <= 0 {
+            return 0.0;
+        }
+        self.zram_orig_delta as f64 / self.zram_compr_delta as f64
+    }
+}
+
+/// Live rootless experiment: spawns an isolated simulated background app scope, applies real
+/// cgroup v2 `memory.reclaim`, measures physical DRAM freed into ZRAM, and measures wake-up latency.
+pub fn run_reclaim_benchmark(
+    platform: &dyn MemoryPlatform,
+    profile: BenchProfile,
+    size_mb: usize,
+    reclaim_mb: usize,
+) -> Result<ReclaimBenchResult, String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let unit = format!("ramtier-reclaim-bench-{}", std::process::id());
+
+    let mut child = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--unit",
+            &unit,
+        ])
+        .arg(exe)
+        .args([
+            "_hold-mem",
+            "--profile",
+            profile.as_str(),
+            "--size-mb",
+            &size_mb.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("failed to spawn isolated systemd-run scope: {e}"))?;
+
+    let mut child_stdin = child.stdin.take().ok_or("missing child stdin")?;
+    let child_stdout = child.stdout.take().ok_or("missing child stdout")?;
+    let mut reader = BufReader::new(child_stdout);
+
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .map_err(|e| format!("failed reading worker READY line: {e}"))?;
+    let cgroup_path_str = ready_line
+        .trim()
+        .strip_prefix("READY ")
+        .ok_or_else(|| format!("unexpected worker output: '{ready_line}'"))?;
+    let cgroup_path = PathBuf::from(cgroup_path_str);
+
+    // Let counters settle briefly.
+    thread::sleep(Duration::from_millis(80));
+
+    let (scope_ram_before, _) = read_cgroup_usage(&cgroup_path)
+        .ok_or_else(|| format!("cannot read cgroup usage at {}", cgroup_path.display()))?;
+    let before = platform.snapshot()?;
+
+    // Execute real rootless cgroup v2 memory.reclaim!
+    let reclaim_bytes = (reclaim_mb as u64) * (MIB as u64);
+    let t_reclaim = Instant::now();
+    if let Err(e) = fs::write(
+        cgroup_path.join("memory.reclaim"),
+        format!("{reclaim_bytes}\n"),
+    ) {
+        // Kernel returns EAGAIN if partial reclaim occurred — still inspect real reclaimed amount.
+        if e.raw_os_error() != Some(11) {
+            let _ = child.kill();
+            return Err(format!(
+                "writing {}/memory.reclaim failed: {e}",
+                cgroup_path.display()
+            ));
+        }
+    }
+    let reclaim_duration_ms = t_reclaim.elapsed().as_secs_f64() * 1000.0;
+
+    let (scope_ram_after, scope_swap_after) =
+        read_cgroup_usage(&cgroup_path).unwrap_or((scope_ram_before, 0));
+    let after = platform.snapshot()?;
+
+    // Wake the background app up and measure exact swap-in + touch latency.
+    writeln!(child_stdin, "WAKE").map_err(|e| e.to_string())?;
+    child_stdin.flush().map_err(|e| e.to_string())?;
+
+    let mut woken_line = String::new();
+    reader
+        .read_line(&mut woken_line)
+        .map_err(|e| format!("failed reading worker WOKEN line: {e}"))?;
+    let _ = child.wait();
+
+    let wakeup_us: u64 = woken_line
+        .trim()
+        .strip_prefix("WOKEN ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let wakeup_duration_ms = wakeup_us as f64 / 1000.0;
+    let wakeup_throughput_mib_s = if wakeup_duration_ms > 0.0 {
+        (size_mb as f64) / (wakeup_duration_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    let (zram_orig_delta, zram_compr_delta, zram_mem_delta, zram_huge_delta, _, active_zram_alg) =
+        zram_deltas(&before, &after);
+
+    Ok(ReclaimBenchResult {
+        profile,
+        size_mb,
+        requested_reclaim_mb: reclaim_mb,
+        active_zram_alg,
+        scope_ram_before,
+        scope_ram_after,
+        scope_swap_after,
+        zram_orig_delta,
+        zram_compr_delta,
+        zram_mem_delta,
+        zram_huge_delta,
+        reclaim_duration_ms,
+        wakeup_duration_ms,
+        wakeup_throughput_mib_s,
+    })
+}
+
+/// Internal worker spawned inside an isolated scope by `run_reclaim_benchmark`.
+pub fn run_hold_mem_worker(profile: BenchProfile, size_mb: usize) -> Result<(), String> {
+    let total_bytes = size_mb * MIB;
+    let num_pages = total_bytes / PAGE_SIZE;
+    let mut buffer = vec![0u8; total_bytes];
+    let mut rng = XorShift64::new(0xABCD_1234_5678_9EF0);
+    for page_idx in 0..num_pages {
+        let start = page_idx * PAGE_SIZE;
+        fill_page(
+            &mut buffer[start..start + PAGE_SIZE],
+            page_idx,
+            profile,
+            &mut rng,
+        );
+    }
+
+    let cgroup_path = read_self_cgroup_memory()
+        .map(|(p, _, _)| p)
+        .ok_or("could not resolve /proc/self/cgroup")?;
+    println!("READY {}", cgroup_path.display());
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+
+    let t = Instant::now();
+    let mut checksum = 0u64;
+    for page_idx in 0..num_pages {
+        let off = page_idx * PAGE_SIZE + 64;
+        let v = buffer[off].wrapping_add(1);
+        buffer[off] = v;
+        checksum = checksum.wrapping_add(v as u64);
+    }
+    black_box(checksum);
+    let elapsed_us = t.elapsed().as_micros() as u64;
+    println!("WOKEN {elapsed_us} {checksum}");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct AlgoBenchRow {
+    pub profile: BenchProfile,
+    pub algorithm: String,
+    pub raw_bytes: usize,
+    pub compressed_bytes: usize,
+    pub page4k_ratio: f64,
+    pub stream_ratio: f64,
+    pub compress_mib_s: f64,
+    pub decompress_mib_s: f64,
+}
+
+/// Compare installed compressors (lzop, lz4, zstd levels) on realistic desktop workload pages:
+/// measures BOTH strict independent 4 KiB page ratios (matching kernel ZRAM semantics with zero
+/// cross-page dictionary) AND streaming compression/decompression throughput.
+pub fn run_algo_shootout(profile: BenchProfile, size_mb: usize) -> Result<Vec<AlgoBenchRow>, String> {
+    let total_bytes = size_mb.clamp(4, 128) * MIB;
+    let num_pages = total_bytes / PAGE_SIZE;
+    let mut buffer = vec![0u8; total_bytes];
+    let mut rng = XorShift64::new(0x1122_3344_5566_7788);
+    for page_idx in 0..num_pages {
+        let start = page_idx * PAGE_SIZE;
+        fill_page(
+            &mut buffer[start..start + PAGE_SIZE],
+            page_idx,
+            profile,
+            &mut rng,
+        );
+    }
+
+    let specs: [(&str, &str, &[&str], &str, &[&str]); 5] = [
+        ("lzo (lzop -1)", "lzop", &["-1", "-c"], "lzop", &["-d", "-c"]),
+        ("lz4 -1", "lz4", &["-1", "-c"], "lz4", &["-d", "-c"]),
+        ("zstd -1", "zstd", &["-1", "-c", "-q"], "zstd", &["-d", "-c", "-q"]),
+        ("zstd -3", "zstd", &["-3", "-c", "-q"], "zstd", &["-d", "-c", "-q"]),
+        ("zstd -6", "zstd", &["-6", "-c", "-q"], "zstd", &["-d", "-c", "-q"]),
+    ];
+
+    let sample_pages = num_pages.min(48);
+    let mut rows = Vec::new();
+    for (label, c_bin, c_args, d_bin, d_args) in specs {
+        let Ok((compressed, comp_secs)) = pipe_through_tool(c_bin, c_args, &buffer) else {
+            continue;
+        };
+        if compressed.is_empty() {
+            continue;
+        }
+        let Ok((decompressed, decomp_secs)) = pipe_through_tool(d_bin, d_args, &compressed) else {
+            continue;
+        };
+        if decompressed.len() != buffer.len() {
+            continue;
+        }
+
+        // Measure strict independent 4 KiB page ratio (subtracting empty-frame container header).
+        let hdr_len = pipe_through_tool(c_bin, c_args, &[])
+            .map(|(v, _)| v.len())
+            .unwrap_or(0);
+        // Sample proportionally across 4-page blocks (preserving exact mixed 2:1:1 composition).
+        let group_stride = ((num_pages / sample_pages).max(1) / 4).max(1) * 4;
+        let mut page_compr_sum = 0usize;
+        let mut sampled = 0usize;
+        let mut group = 0usize;
+        while group * group_stride + 3 < num_pages && sampled < sample_pages {
+            let base = group * group_stride;
+            for offset in 0..4 {
+                if sampled >= sample_pages {
+                    break;
+                }
+                let page_idx = base + offset;
+                let page = &buffer[page_idx * PAGE_SIZE..(page_idx + 1) * PAGE_SIZE];
+                if let Ok((out, _)) = pipe_through_tool(c_bin, c_args, page) {
+                    let payload = out.len().saturating_sub(hdr_len).max(1);
+                    page_compr_sum += payload.min(PAGE_SIZE);
+                    sampled += 1;
+                }
+            }
+            group += 1;
+        }
+        let page4k_ratio = if page_compr_sum > 0 && sampled > 0 {
+            (sampled * PAGE_SIZE) as f64 / page_compr_sum as f64
+        } else {
+            total_bytes as f64 / compressed.len() as f64
+        };
+
+        let raw_mib = total_bytes as f64 / MIB as f64;
+        rows.push(AlgoBenchRow {
+            profile,
+            algorithm: label.to_string(),
+            raw_bytes: total_bytes,
+            compressed_bytes: compressed.len(),
+            page4k_ratio,
+            stream_ratio: total_bytes as f64 / compressed.len() as f64,
+            compress_mib_s: raw_mib / comp_secs.max(1e-6),
+            decompress_mib_s: raw_mib / decomp_secs.max(1e-6),
+        });
+    }
+
+    if rows.is_empty() {
+        return Err("no supported compression CLIs found (lzop, lz4, zstd)".to_string());
+    }
+    Ok(rows)
+}
+
+fn pipe_through_tool(bin: &str, args: &[&str], input: &[u8]) -> Result<(Vec<u8>, f64), String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+
+    let t0 = Instant::now();
+    let reader_handle = thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+
+    stdin.write_all(input).map_err(|e| e.to_string())?;
+    drop(stdin);
+
+    let out = reader_handle.join().map_err(|_| "reader thread panicked")?;
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let secs = t0.elapsed().as_secs_f64();
+    if !status.success() {
+        return Err(format!("{bin} exited with {status}"));
+    }
+    Ok((out, secs))
+}
+
 fn zram_deltas(
     before: &SystemMemorySnapshot,
     after: &SystemMemorySnapshot,
-) -> (i64, i64, i64, f64, String) {
+) -> (i64, i64, i64, i64, f64, String) {
     let b = before.zram_devices.first();
     let a = after.zram_devices.first();
     match (b, a) {
         (Some(bz), Some(az)) => (
             az.orig_data_size as i64 - bz.orig_data_size as i64,
             az.compr_data_size as i64 - bz.compr_data_size as i64,
+            az.mem_used_total as i64 - bz.mem_used_total as i64,
             az.huge_pages as i64 - bz.huge_pages as i64,
             az.compression_ratio(),
             az.active_algorithm.clone(),
@@ -215,11 +630,12 @@ fn zram_deltas(
         (_, Some(az)) => (
             az.orig_data_size as i64,
             az.compr_data_size as i64,
+            az.mem_used_total as i64,
             az.huge_pages as i64,
             az.compression_ratio(),
             az.active_algorithm.clone(),
         ),
-        _ => (0, 0, 0, 0.0, "none".to_string()),
+        _ => (0, 0, 0, 0, 0.0, "none".to_string()),
     }
 }
 
@@ -236,22 +652,44 @@ fn fill_page(page: &mut [u8], page_idx: usize, profile: BenchProfile, rng: &mut 
 }
 
 fn fill_browser_page(page: &mut [u8], page_idx: usize, rng: &mut XorShift64) {
-    let template = b"{\"node\":\"div\",\"class\":\"flex items-center gap-2\",\"tab\":0000,\"text\":\"Omarchy browser DOM state cache entry\"}\n";
+    // Realistic heterogeneous browser heap: structured JSON/DOM fragments + variable strings + pointers.
+    // Avoids trivially repeating identical 100-byte loops so compression ratios match real desktop apps (~2.5-4.5:1).
+    let words: [&[u8]; 16] = [
+        b"\"class\":\"flex-col\",",
+        b"\"node\":\"section\",",
+        b"\"href\":\"https://github.com/omacom/omarchy\",",
+        b"\"aria-label\":\"workspace-panel\",",
+        b"\"style\":\"padding:8px;margin:4px;\",",
+        b"\"dataset\":{\"state\":\"idle\",\"tab\":",
+        b"\"text\":\"Memory tier compression telemetry\",",
+        b"\"children\":[null,null],",
+        b"\"transform\":\"translate3d(0,0,0)\",",
+        b"\"fontFamily\":\"JetBrainsMono\",",
+        b"\"background\":\"#1e1e2e\",",
+        b"\"foreground\":\"#cdd6f4\",",
+        b"\"scrollTop\":1042,",
+        b"\"boundingRect\":{\"w\":1920,\"h\":1080},",
+        b"\"listeners\":[\"click\",\"wheel\"],",
+        b"\"cacheKey\":\"sha256:",
+    ];
     let mut pos = 0;
+    let mut seq = page_idx as u64 ^ 0x9E37_79B9_7F4A_7C15;
     while pos < page.len() {
-        let take = template.len().min(page.len() - pos);
-        page[pos..pos + take].copy_from_slice(&template[..take]);
+        seq = seq.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let w = words[(seq >> 60) as usize & 15];
+        let take = w.len().min(page.len() - pos);
+        page[pos..pos + take].copy_from_slice(&w[..take]);
         pos += take;
-    }
-    // Sprinkle small per-page dynamic state (IDs / pointers) so pages aren't identical.
-    let id_bytes = (page_idx as u64 ^ rng.next()).to_le_bytes();
-    for (i, b) in id_bytes.iter().enumerate() {
-        page[(i * 97) % PAGE_SIZE] = *b;
+        if pos + 16 <= page.len() {
+            let v = rng.next();
+            let hex = format!("{:016x}", v);
+            page[pos..pos + 16].copy_from_slice(hex.as_bytes());
+            pos += 16;
+        }
     }
 }
 
 fn fill_structured_code_page(page: &mut [u8], page_idx: usize) {
-    // Sparse pointer/struct table with lots of zero bytes (typical compiler/IDE AST heap).
     for (i, chunk) in page.chunks_exact_mut(8).enumerate() {
         if i % 3 == 0 {
             let val = ((page_idx as u64) << 16) | (i as u64);
@@ -263,7 +701,6 @@ fn fill_structured_code_page(page: &mut [u8], page_idx: usize) {
 }
 
 fn fill_ai_page(page: &mut [u8], rng: &mut XorShift64) {
-    // High-entropy quantized weight / media buffer with small structured 128-byte header.
     page[..128].fill(0x20);
     for chunk in page[128..].chunks_exact_mut(8) {
         chunk.copy_from_slice(&rng.next().to_le_bytes());
@@ -351,7 +788,7 @@ mod tests {
         }
         let h_browser = sample_entropy(&b_buf, 16);
         let h_ai = sample_entropy(&a_buf, 16);
-        assert!(h_browser < 5.5, "browser entropy={h_browser}");
+        assert!(h_browser < 6.0, "browser entropy={h_browser}");
         assert!(h_ai > 7.5, "ai entropy={h_ai}");
     }
 }

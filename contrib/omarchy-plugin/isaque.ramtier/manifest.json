@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "isaque.ramtier",
+  "name": "RamTier",
+  "version": "0.2.0",
+  "author": "isaquegozzi",
+  "license": "MIT",
+  "description": "Live ZRAM compression ratio, net DRAM saved, PSI memory pressure, and tiered memory audit powered by ramtier.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "RamTier",
+    "description": "Tiered RAM compression, ZRAM savings, and PSI pressure monitor",
+    "category": "System",
+    "aliases": ["ramtier", "zram", "memory", "swap", "psi"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

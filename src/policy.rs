@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crate::model::{AuditFinding, Severity, SystemMemorySnapshot, TierAction};
 
 const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 
 #[derive(Debug, Clone)]
 pub struct PolicyConfig {
@@ -11,6 +12,7 @@ pub struct PolicyConfig {
     pub psi_some_trigger: f64,
     pub psi_some_abort: f64,
     pub min_scope_anon_bytes: u64,
+    pub min_idle_secs: u64,
     pub reclaim_fraction: f64,
     pub max_reclaim_per_step_bytes: u64,
     pub max_scopes_per_tick: usize,
@@ -21,6 +23,7 @@ pub struct PolicyConfig {
     pub zram_writeback_huge_min_bytes: u64,
     pub zram_op_cooldown: Duration,
     pub max_load_ratio_for_recomp: f64,
+    pub user_only: bool,
 }
 
 impl Default for PolicyConfig {
@@ -30,6 +33,7 @@ impl Default for PolicyConfig {
             psi_some_trigger: 5.0,
             psi_some_abort: 45.0,
             min_scope_anon_bytes: 128 * MIB,
+            min_idle_secs: 120,
             reclaim_fraction: 0.15,
             max_reclaim_per_step_bytes: 64 * MIB,
             max_scopes_per_tick: 3,
@@ -40,6 +44,7 @@ impl Default for PolicyConfig {
             zram_writeback_huge_min_bytes: 32 * MIB,
             zram_op_cooldown: Duration::from_secs(300),
             max_load_ratio_for_recomp: 0.65,
+            user_only: false,
         }
     }
 }
@@ -69,7 +74,6 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
     }
 
     for z in &snap.zram_devices {
-        // 1. LRU inversion: ZRAM without backing_dev stacked above a disk swapfile.
         if z.backing_dev.is_none() && has_disk_swap {
             findings.push(AuditFinding {
                 id: "ZRAM_DISK_LRU_INVERSION",
@@ -81,7 +85,7 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
                 detail: format!(
                     "{} ({:.1} GiB, {}) sits at higher priority than disk swap without writeback. When {} fills, cold pages remain pinned in RAM while newer pages spill directly to slower disk swap.",
                     z.name,
-                    z.disksize as f64 / (1024.0 * MIB as f64),
+                    z.disksize as f64 / GIB as f64,
                     z.active_algorithm,
                     z.name
                 ),
@@ -89,7 +93,6 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
             });
         }
 
-        // 2. Single-stage compression despite kernel multi-comp support.
         let is_fast_alg = matches!(z.active_algorithm.as_str(), "lzo-rle" | "lzo" | "lz4");
         if z.supports_recomp && z.recomp_algorithms.is_empty() && is_fast_alg {
             findings.push(AuditFinding {
@@ -106,11 +109,10 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
                     z.compr_data_size as f64 / MIB as f64,
                     snap.kernel_release
                 ),
-                recommendation: "Configure secondary zstd recompression (e.g. `compression-algorithm = lzo-rle zstd(level=3)`) and let ramtier recompress aged idle pages in the background to gain ~25-45% more density without hurting hot-path latency.".to_string(),
+                recommendation: "Configure secondary zstd(level=1) recompression (`compression-algorithm = lzo-rle zstd(level=1)`) and let ramtier recompress aged idle pages in the background to gain ~25-40% extra density without hurting hot-path latency.".to_string(),
             });
         }
 
-        // 3. Incompressible huge_pages footprint / churn.
         let huge_bytes = z.huge_pages_bytes(snap.page_size);
         let huge_since_bytes = z.huge_pages_since_bytes(snap.page_size);
         if huge_bytes >= 32 * MIB || huge_since_bytes >= 256 * MIB {
@@ -136,7 +138,6 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
             });
         }
 
-        // 4. zsmalloc fragmentation.
         let frag = z.fragmentation_pct();
         if frag >= 8.0 && z.mem_used_total >= 128 * MIB {
             findings.push(AuditFinding {
@@ -173,6 +174,11 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
         });
     }
 
+    let writable_bg = snap
+        .scopes
+        .iter()
+        .filter(|s| s.reclaim_writable && !s.is_focused && !s.is_visible_on_active_workspace)
+        .count();
     let bg_reclaimable: Vec<_> = snap
         .scopes
         .iter()
@@ -196,8 +202,10 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
                 bg_reclaimable.len(),
                 total_bg_mib
             ),
-            detail: "With cgroup v2 memory.reclaim + compositor focus awareness, hidden/background apps can be gently folded into compressed RAM before PSI approaches systemd-oomd kill thresholds.".to_string(),
-            recommendation: "Run `ramtier plan` (or `ramtier daemon --dry-run`) to inspect per-scope reclaim decisions safely.".to_string(),
+            detail: format!(
+                "With cgroup v2 memory.reclaim ({writable_bg} background scopes writable rootless!) + compositor focus awareness, hidden apps can be gently folded into compressed RAM before PSI spikes."
+            ),
+            recommendation: "Run `ramtier daemon --user-only --apply` (rootless) or preview with `ramtier plan --dry-run`.".to_string(),
         });
     }
 
@@ -213,10 +221,24 @@ pub fn plan_actions(
 ) -> Vec<TierAction> {
     let mut actions = Vec::new();
 
-    // Guard: if severe foreground thrashing is already underway, stand down and let kernel/oomd react.
     if snap.psi_memory.some_avg10 >= cfg.psi_some_abort {
         return actions;
     }
+
+    // Guard: if ZRAM has no backing_dev and is already saturated with incompressible huge_pages (>35%),
+    // halve proactive reclaim slices so we don't burn CPU moving incompressible AI/media data into RAM-backed ZRAM.
+    let zram_high_incompressible = snap.zram_devices.iter().any(|z| {
+        if z.backing_dev.is_some() || z.orig_data_size < 128 * MIB {
+            return false;
+        }
+        let huge_bytes = z.huge_pages_bytes(snap.page_size);
+        (huge_bytes as f64 / z.orig_data_size as f64) > 0.35
+    });
+    let effective_fraction = if zram_high_incompressible {
+        cfg.reclaim_fraction * 0.5
+    } else {
+        cfg.reclaim_fraction
+    };
 
     // Tier 1: Targeted cgroup v2 proactive reclaim on hidden/unfocused background app scopes.
     let mem_pressure = snap.mem_used_pct() >= cfg.mem_used_trigger_pct
@@ -230,7 +252,15 @@ pub fn plan_actions(
                 if !s.has_reclaim_knob || s.is_focused || s.is_visible_on_active_workspace {
                     return false;
                 }
+                if cfg.user_only && !s.reclaim_writable {
+                    return false;
+                }
                 if s.anon_bytes < cfg.min_scope_anon_bytes {
+                    return false;
+                }
+                if let Some(idle) = s.idle_secs
+                    && idle < cfg.min_idle_secs
+                {
                     return false;
                 }
                 if let Some(last) = state.last_scope_reclaim.get(&s.name)
@@ -242,11 +272,14 @@ pub fn plan_actions(
             })
             .collect();
 
-        // Prefer least-recently-focused (largest focusHistoryID), then largest inactive_anon / anon.
         candidates.sort_by(|a, b| {
+            let idle_a = a.idle_secs.unwrap_or(0);
+            let idle_b = b.idle_secs.unwrap_or(0);
             let fa = a.min_focus_history_id.unwrap_or(i64::MAX);
             let fb = b.min_focus_history_id.unwrap_or(i64::MAX);
-            fb.cmp(&fa)
+            idle_b
+                .cmp(&idle_a)
+                .then_with(|| fb.cmp(&fa))
                 .then_with(|| b.inactive_anon_bytes.cmp(&a.inactive_anon_bytes))
                 .then_with(|| b.anon_bytes.cmp(&a.anon_bytes))
         });
@@ -257,7 +290,7 @@ pub fn plan_actions(
             } else {
                 scope.anon_bytes
             };
-            let target = ((basis as f64) * cfg.reclaim_fraction) as u64;
+            let target = ((basis as f64) * effective_fraction) as u64;
             let bytes = target.clamp(8 * MIB, cfg.max_reclaim_per_step_bytes);
 
             let label = if scope.window_classes.is_empty() {
@@ -266,20 +299,30 @@ pub fn plan_actions(
                 format!("{} [{}]", scope.name, scope.window_classes.join(","))
             };
 
+            let idle_note = scope
+                .idle_secs
+                .map(|s| format!(", idle {s}s"))
+                .unwrap_or_default();
+
             actions.push(TierAction::ReclaimCgroup {
                 scope_name: label,
                 cgroup_path: scope.path.clone(),
                 bytes,
                 reason: format!(
-                    "background scope (anon {:.0} MiB, inactive {:.0} MiB) under {:.1}% RAM / PSI {:.2}%",
+                    "background scope (anon {:.0} MiB, inactive {:.0} MiB{}) under {:.1}% RAM / PSI {:.2}%",
                     scope.anon_bytes as f64 / MIB as f64,
                     scope.inactive_anon_bytes as f64 / MIB as f64,
+                    idle_note,
                     snap.mem_used_pct(),
                     snap.psi_memory.some_avg10
                 ),
             });
             state.last_scope_reclaim.insert(scope.name.clone(), now);
         }
+    }
+
+    if cfg.user_only {
+        return actions;
     }
 
     let load_ratio = snap.loadavg_1m / (snap.cpu_count.max(1) as f64);
@@ -381,6 +424,90 @@ pub fn plan_actions(
     actions
 }
 
+/// Generate tailored, non-destructive Omarchy/Linux configuration snippets based on live hardware telemetry.
+pub fn generate_profile_text(snap: &SystemMemorySnapshot, mode: &str) -> Result<String, String> {
+    let ram_gib = (snap.mem_total as f64 / GIB as f64).round() as u64;
+    let has_disk_swap = snap.has_disk_swap();
+    let supports_recomp = snap.zram_devices.iter().any(|z| z.supports_recomp);
+
+    let effective_mode = if mode == "auto" {
+        if has_disk_swap && ram_gib >= 12 {
+            "zram-2stage"
+        } else if ram_gib <= 8 {
+            "zram-low-memory"
+        } else {
+            "zram-2stage"
+        }
+    } else {
+        mode
+    };
+
+    match effective_mode {
+        "zram-2stage" => Ok(format!(
+            "# Recommended Profile: 2-Stage ZRAM (Host: {ram_gib} GiB RAM, kernel {}, multi-comp={supports_recomp})\n\
+             # File: /etc/systemd/zram-generator.conf.d/95-ramtier-zram-recomp.conf\n\
+             [zram0]\n\
+             zram-size = {}\n\
+             compression-algorithm = lzo-rle zstd(level=1)\n\
+             swap-priority = 100\n\
+             options = discard=pages\n\n\
+             # Pair with:\n\
+             # 1) Rootless user daemon for Tier 1 background app reclaim:\n\
+             #    ramtier daemon --user-only --apply --interval 5\n\
+             # 2) Optional system daemon (root) for Tier 2/3 idle zstd recompression & zsmalloc compact:\n\
+             #    ramtier daemon --apply --interval 15\n",
+            snap.kernel_release,
+            if ram_gib <= 8 { "ram" } else { "min(ram / 2, 8192)" }
+        )),
+        "zram-low-memory" => Ok(format!(
+            "# Recommended Profile: Low-Memory 2-Stage ZRAM (Host: {ram_gib} GiB RAM)\n\
+             # File: /etc/systemd/zram-generator.conf.d/95-ramtier-low-memory.conf\n\
+             [zram0]\n\
+             zram-size = ram\n\
+             compression-algorithm = lz4 zstd(level=1)\n\
+             swap-priority = 100\n\
+             options = discard=pages\n\n\
+             # File: /etc/sysctl.d/zz-ramtier-low-memory.conf\n\
+             vm.swappiness=100\n\
+             vm.page-cluster=0\n"
+        )),
+        "zswap-disk" => Ok(format!(
+            "# Recommended Profile: Zswap + Existing Disk Swapfile (Host: {ram_gib} GiB RAM, disk_swap={has_disk_swap})\n\
+             # Eliminates ZRAM/swapfile LRU inversion by making compressed RAM an LRU cache in front of disk swap.\n\
+             # 1) Disable zram0 via empty override /etc/systemd/zram-generator.conf.d/99-disable-zram.conf:\n\
+             #    [zram0]\n\
+             #    zram-size = 0\n\
+             # 2) Enable zswap via /etc/tmpfiles.d/99-ramtier-zswap.conf:\n\
+             w /sys/module/zswap/parameters/enabled - - - - Y\n\
+             w /sys/module/zswap/parameters/compressor - - - - zstd\n\
+             w /sys/module/zswap/parameters/max_pool_percent - - - - 25\n\
+             w /sys/module/zswap/parameters/shrinker_enabled - - - - Y\n\n\
+             # 3) Keep vm.swappiness tuned for desktop (e.g. 60 for general desktop, 10-20 for local-AI heavy hosts).\n"
+        )),
+        "user-daemon" => Ok(
+            "# Rootless Tier 1 Proactive Reclaim (No root required!)\n\
+             # Install user unit to ~/.config/systemd/user/ramtier.service and run:\n\
+             #   systemctl --user enable --now ramtier.service\n\
+             [Unit]\n\
+             Description=ramtier rootless proactive background app memory reclaim\n\
+             After=graphical-session.target\n\n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart=%h/.local/bin/ramtier daemon --user-only --apply --interval 5\n\
+             Restart=on-failure\n\
+             RestartSec=5\n\
+             Nice=10\n\
+             MemoryMax=24M\n\n\
+             [Install]\n\
+             WantedBy=graphical-session.target\n"
+                .to_string(),
+        ),
+        other => Err(format!(
+            "unknown profile mode '{other}' (expected: auto, zram-2stage, zram-low-memory, zswap-disk, user-daemon)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,8 +519,8 @@ mod tests {
             os_name: "Linux".to_string(),
             kernel_release: "7.3.6-11-omarchy".to_string(),
             page_size: 4096,
-            mem_total: 16 * 1024 * MIB,
-            mem_available: 3 * 1024 * MIB, // ~81% used
+            mem_total: 16 * GIB,
+            mem_available: 3 * GIB,
             cpu_count: 12,
             loadavg_1m: 1.5,
             mglru_mask: Some(7),
@@ -403,21 +530,21 @@ mod tests {
         snap.swaps.push(SwapEntry {
             filename: "/swap/swapfile".to_string(),
             kind: "file".to_string(),
-            size_bytes: 16 * 1024 * MIB,
+            size_bytes: 16 * GIB,
             used_bytes: 0,
             priority: 0,
             is_zram: false,
         });
         snap.zram_devices.push(ZramDeviceState {
             name: "zram0".to_string(),
-            disksize: 8 * 1024 * MIB,
+            disksize: 8 * GIB,
             active_algorithm: "lzo-rle".to_string(),
             supports_recomp: true,
             supports_compressed_writeback: true,
             orig_data_size: 1400 * MIB,
             compr_data_size: 490 * MIB,
-            mem_used_total: 550 * MIB, // >10% fragmentation
-            huge_pages: 14000,         // ~54.7 MiB
+            mem_used_total: 550 * MIB,
+            huge_pages: 14000,
             huge_pages_since: 130000,
             ..Default::default()
         });
@@ -427,8 +554,22 @@ mod tests {
             anon_bytes: 900 * MIB,
             inactive_anon_bytes: 300 * MIB,
             has_reclaim_knob: true,
+            reclaim_writable: true,
             is_focused: true,
             is_visible_on_active_workspace: true,
+            idle_secs: Some(0),
+            ..Default::default()
+        });
+        snap.scopes.push(CgroupScope {
+            name: "app-recent-bg.scope".to_string(),
+            path: PathBuf::from("/tmp/recent"),
+            anon_bytes: 500 * MIB,
+            inactive_anon_bytes: 200 * MIB,
+            has_reclaim_knob: true,
+            reclaim_writable: true,
+            is_focused: false,
+            is_visible_on_active_workspace: false,
+            idle_secs: Some(20), // Too fresh (< 120s)!
             ..Default::default()
         });
         snap.scopes.push(CgroupScope {
@@ -437,8 +578,10 @@ mod tests {
             anon_bytes: 800 * MIB,
             inactive_anon_bytes: 400 * MIB,
             has_reclaim_knob: true,
+            reclaim_writable: true,
             is_focused: false,
             is_visible_on_active_workspace: false,
+            idle_secs: Some(360),
             min_focus_history_id: Some(5),
             window_classes: vec!["chromium".to_string()],
             ..Default::default()
@@ -458,14 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn planner_protects_focused_scope_and_respects_cooldown() {
+    fn planner_protects_focused_and_recently_unfocused_scopes() {
         let snap = sample_omarchy_snapshot();
         let cfg = PolicyConfig::default();
         let mut state = PolicyState::default();
         let t0 = Instant::now();
 
         let actions = plan_actions(&snap, &cfg, &mut state, t0);
-        // Should reclaim ONLY background scope + compact zram0 (not focused scope!).
         assert!(actions.iter().any(|a| matches!(
             a,
             TierAction::ReclaimCgroup { scope_name, .. } if scope_name.contains("app-bg-browser.scope")
@@ -474,11 +616,29 @@ mod tests {
             a,
             TierAction::ReclaimCgroup { scope_name, .. } if scope_name.contains("app-focused.scope")
         )));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            TierAction::ReclaimCgroup { scope_name, .. } if scope_name.contains("app-recent-bg.scope")
+        )));
         assert!(actions.iter().any(|a| matches!(a, TierAction::CompactZram { .. })));
 
-        // Second tick immediately after must emit zero actions due to cooldowns.
         let actions2 = plan_actions(&snap, &cfg, &mut state, t0 + Duration::from_secs(10));
         assert!(actions2.is_empty());
+    }
+
+    #[test]
+    fn user_only_mode_skips_root_zram_actions() {
+        let snap = sample_omarchy_snapshot();
+        let cfg = PolicyConfig {
+            user_only: true,
+            ..Default::default()
+        };
+        let mut state = PolicyState::default();
+        let actions = plan_actions(&snap, &cfg, &mut state, Instant::now());
+        assert!(!actions.is_empty());
+        assert!(actions
+            .iter()
+            .all(|a| matches!(a, TierAction::ReclaimCgroup { .. })));
     }
 
     #[test]

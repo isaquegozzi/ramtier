@@ -1,18 +1,41 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::model::{
     ActionOutcome, CgroupScope, HyprlandState, PsiMemory, SwapEntry, SystemMemorySnapshot,
     TierAction, VmStatCounters, VmTunables, ZramDeviceState, ZswapState,
 };
 use crate::platform::MemoryPlatform;
-use crate::platform::hyprland::query_hyprland;
+use crate::platform::hyprland::{HyprlandFocusTracker, query_hyprland};
 
-pub struct LinuxPlatform;
+pub struct LinuxPlatform {
+    tracker: Option<HyprlandFocusTracker>,
+}
+
+impl LinuxPlatform {
+    pub fn new() -> Self {
+        Self { tracker: None }
+    }
+
+    pub fn with_hyprland_events() -> Self {
+        Self {
+            tracker: Some(HyprlandFocusTracker::spawn()),
+        }
+    }
+}
+
+impl Default for LinuxPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl MemoryPlatform for LinuxPlatform {
     fn snapshot(&self) -> Result<SystemMemorySnapshot, String> {
+        let euid = detect_euid();
         let mut snap = SystemMemorySnapshot {
             os_name: "Linux".to_string(),
             kernel_release: read_trimmed("/proc/sys/kernel/osrelease")
@@ -26,7 +49,7 @@ impl MemoryPlatform for LinuxPlatform {
 
         parse_meminfo(&mut snap)?;
         snap.swaps = parse_swaps();
-        snap.zram_devices = read_zram_devices();
+        snap.zram_devices = read_zram_devices(euid);
         snap.zswap = read_zswap(
             snap.zswap.meminfo_zswap_bytes,
             snap.zswap.meminfo_zswapped_bytes,
@@ -40,7 +63,7 @@ impl MemoryPlatform for LinuxPlatform {
         snap.damon_reclaim_enabled = damon_reclaim;
         snap.loadavg_1m = read_loadavg_1m();
         snap.hyprland = query_hyprland();
-        snap.scopes = read_app_scopes(snap.hyprland.as_ref());
+        snap.scopes = read_app_scopes(snap.hyprland.as_ref(), self.tracker.as_ref(), euid);
 
         Ok(snap)
     }
@@ -92,6 +115,64 @@ impl MemoryPlatform for LinuxPlatform {
     }
 }
 
+/// Read the current process's cgroup v2 memory & swap usage (useful for isolated chamber benchmarks).
+pub fn read_self_cgroup_memory() -> Option<(PathBuf, u64, u64)> {
+    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in raw.lines() {
+        if let Some(rel) = line.strip_prefix("0::") {
+            let trimmed = rel.trim().trim_start_matches('/');
+            let dir = PathBuf::from("/sys/fs/cgroup").join(trimmed);
+            let mem = read_trimmed(dir.join("memory.current"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let swap = read_trimmed(dir.join("memory.swap.current"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            return Some((dir, mem, swap));
+        }
+    }
+    None
+}
+
+/// Read memory.current and memory.swap.current for a specific cgroup path.
+pub fn read_cgroup_usage(path: &Path) -> Option<(u64, u64)> {
+    let mem = read_trimmed(path.join("memory.current"))?.parse::<u64>().ok()?;
+    let swap = read_trimmed(path.join("memory.swap.current"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((mem, swap))
+}
+
+pub fn detect_euid() -> u32 {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut cols = rest.split_whitespace();
+                let _real = cols.next();
+                if let Some(eff) = cols.next().and_then(|v| v.parse::<u32>().ok()) {
+                    return eff;
+                }
+            }
+        }
+    }
+    1000
+}
+
+/// Side-effect-free write-permission check via stat() only (never opens trigger files O_WRONLY).
+pub fn is_writable_by_euid(path: &Path, euid: u32) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if euid == 0 {
+        return true;
+    }
+    let mode = meta.mode();
+    if meta.uid() == euid && (mode & 0o200 != 0) {
+        return true;
+    }
+    (mode & 0o002) != 0
+}
+
 fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
@@ -100,7 +181,10 @@ fn detect_page_size() -> u64 {
     if let Ok(smaps) = fs::read_to_string("/proc/self/smaps") {
         for line in smaps.lines() {
             if let Some(rest) = line.strip_prefix("KernelPageSize:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
                     && kb > 0
                 {
                     return kb * 1024;
@@ -172,7 +256,7 @@ fn parse_swaps() -> Vec<SwapEntry> {
     out
 }
 
-fn read_zram_devices() -> Vec<ZramDeviceState> {
+fn read_zram_devices(euid: u32) -> Vec<ZramDeviceState> {
     let Ok(entries) = fs::read_dir("/sys/block") else {
         return Vec::new();
     };
@@ -207,6 +291,7 @@ fn read_zram_devices() -> Vec<ZramDeviceState> {
             compressed_writeback_enabled: read_trimmed(base.join("compressed_writeback"))
                 .as_deref()
                 == Some("1"),
+            sysfs_writable: is_writable_by_euid(&base.join("compact"), euid),
             ..Default::default()
         };
 
@@ -414,7 +499,11 @@ fn read_loadavg_1m() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn read_app_scopes(hypr: Option<&HyprlandState>) -> Vec<CgroupScope> {
+fn read_app_scopes(
+    hypr: Option<&HyprlandState>,
+    tracker: Option<&HyprlandFocusTracker>,
+    euid: u32,
+) -> Vec<CgroupScope> {
     let mut app_slice_dirs = Vec::new();
     if let Ok(entries) = fs::read_dir("/sys/fs/cgroup/user.slice") {
         for entry in entries.flatten() {
@@ -434,7 +523,6 @@ fn read_app_scopes(hypr: Option<&HyprlandState>) -> Vec<CgroupScope> {
         }
     }
 
-    // Build PID -> window info map from Hyprland if available.
     let mut pid_windows: HashMap<u32, Vec<(String, bool, i64)>> = HashMap::new();
     let active_pid = hypr.and_then(|h| h.active_window_pid);
     if let Some(h) = hypr {
@@ -447,6 +535,7 @@ fn read_app_scopes(hypr: Option<&HyprlandState>) -> Vec<CgroupScope> {
         }
     }
 
+    let now = Instant::now();
     let mut scopes = Vec::new();
     for dir in app_slice_dirs {
         let Ok(children) = fs::read_dir(&dir) else {
@@ -522,9 +611,20 @@ fn read_app_scopes(hypr: Option<&HyprlandState>) -> Vec<CgroupScope> {
             let mut window_classes: Vec<String> = classes.into_iter().collect();
             window_classes.sort();
 
+            let reclaim_path = path.join("memory.reclaim");
+            let has_reclaim_knob = reclaim_path.exists();
+            let reclaim_writable = has_reclaim_knob && is_writable_by_euid(&reclaim_path, euid);
+            let idle_secs = if is_focused {
+                Some(0)
+            } else {
+                tracker.and_then(|t| t.idle_secs_for_pids(&pids, now))
+            };
+
             scopes.push(CgroupScope {
                 name,
-                has_reclaim_knob: path.join("memory.reclaim").exists(),
+                has_reclaim_knob,
+                reclaim_writable,
+                idle_secs,
                 path,
                 memory_current,
                 swap_current,

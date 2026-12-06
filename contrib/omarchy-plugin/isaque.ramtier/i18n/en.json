@@ -1,0 +1,19 @@
+{
+  "title": "RamTier Memory Tiers",
+  "tooltip": "ZRAM saved: %1 MiB (%2x) · RAM %3% · PSI %4%",
+  "tooltipLoading": "RamTier: waiting for telemetry…",
+  "ramLine": "RAM: %1% used (%2 / %3 GiB)",
+  "zramLine": "ZRAM (%1): %2 MiB → %3 MiB (%4x)",
+  "zramSaved": "Net DRAM saved: +%1 MiB · frag %2%",
+  "hugeLine": "Incompressible huge_pages: %1 MiB",
+  "psiLine": "PSI memory: some %1% · full %2%",
+  "subsystemsLine": "MGLRU: %1 · DAMON: %2 · rootless scopes: %3",
+  "findingsHeader": "Audit findings (%1)",
+  "findingsNone": "No architectural gaps detected",
+  "yes": "on",
+  "no": "off",
+  "avail": "avail",
+  "barSaved": "󰍛 +%1M",
+  "barPct": "󰍛 %1%",
+  "footerHint": "Left click: toggle details · Right click: refresh"
+}
