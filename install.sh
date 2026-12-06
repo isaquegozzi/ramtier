@@ -20,9 +20,8 @@ install -m 644 contrib/omarchy/ramtier-user.service "${SYSTEMD_USER_DIR}/ramtier
 echo "Installed user unit -> ${SYSTEMD_USER_DIR}/ramtier.service (disabled by default; enable with: systemctl --user enable --now ramtier.service)"
 
 if [[ -d "${HOME}/.config/omarchy" ]]; then
-  mkdir -p "$OMARCHY_PLUGINS"
-  rm -rf "${OMARCHY_PLUGINS}/isaque.ramtier"
-  cp -r contrib/omarchy-plugin/isaque.ramtier "${OMARCHY_PLUGINS}/isaque.ramtier"
+  mkdir -p "${OMARCHY_PLUGINS}/isaque.ramtier"
+  cp -a contrib/omarchy-plugin/isaque.ramtier/. "${OMARCHY_PLUGINS}/isaque.ramtier/"
   echo "Installed Omarchy bar plugin -> ${OMARCHY_PLUGINS}/isaque.ramtier"
   if command -v omarchy >/dev/null 2>&1; then
     omarchy plugin validate "${OMARCHY_PLUGINS}/isaque.ramtier" || true
