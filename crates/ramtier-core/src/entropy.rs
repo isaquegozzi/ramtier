@@ -1,12 +1,10 @@
-//! Fast-reject 4 KiB page compressibility pre-filter.
+//! Fast-reject 4 KiB page compressibility pre-filter (`#![no_std]`, zero heap allocation).
 //!
-//! Inspired by upstream kernel `mm/` proposals (and directly portable to FreeBSD / Redox OS),
-//! this module classifies a 4 KiB page in < 2 microseconds by sampling 16-byte strided probes
-//! (unique byte symbols + zero-run density + 4-byte match density) before paying full LZ/Zstd
-//! compression cost on incompressible AI weights, encrypted buffers, or compressed media.
+//! Classifies a 4 KiB page in ~300 ns by inspecting 256 strided byte probes (distinct byte
+//! count via a 256-bit bitmap + zero count + adjacent repeat count), catching incompressible
+//! AI tensors, encrypted blocks, and compressed media before calling a compressor.
 
-#[cfg(test)]
-const PAGE_SIZE: usize = 4096;
+pub const PAGE_SIZE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageClass {
@@ -18,20 +16,15 @@ pub enum PageClass {
     Incompressible,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageEstimate {
     pub class: PageClass,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub distinct_bytes: u16,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub zero_count: u16,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub repeat_hits: u16,
 }
 
 /// Inspect 256 strided bytes (every 16th byte = 6.25% of a 4 KiB page) with zero heap allocation.
-/// Designed to run in O(256) instructions (~250-600 ns) so incompressible pages can be fast-rejected
-/// before invoking LZ4/LZO/Zstd.
 #[inline]
 pub fn fast_classify_page(page: &[u8]) -> PageEstimate {
     if page.len() < 256 {
@@ -43,7 +36,7 @@ pub fn fast_classify_page(page: &[u8]) -> PageEstimate {
         };
     }
 
-    let mut seen = [0u64; 4]; // 256-bit bitmap of observed byte values
+    let mut seen = [0u64; 4];
     let mut zero_count = 0u16;
     let mut repeat_hits = 0u16;
 
@@ -59,7 +52,6 @@ pub fn fast_classify_page(page: &[u8]) -> PageEstimate {
         if b == 0 {
             zero_count += 1;
         }
-        // Adjacent equal-byte check (robust against small 128B headers while catching RLE/runs).
         if idx + 1 < page.len() && page[idx + 1] == b {
             repeat_hits += 1;
         }
@@ -71,10 +63,6 @@ pub fn fast_classify_page(page: &[u8]) -> PageEstimate {
         (seen[0].count_ones() + seen[1].count_ones() + seen[2].count_ones() + seen[3].count_ones())
             as u16;
 
-    // Calibrated on 256 strided probes of 4 KiB pages:
-    // - Uniform high-entropy (even with a 128-byte uniform header): ~158 distinct bytes, ~1 zero, <=9 adjacent hits.
-    // - ASCII/JSON/DOM text: <= 95 distinct bytes.
-    // - Sparse pointers/code/AST: high zero_count (> 48) and low distinct_bytes.
     let class = if zero_count >= 250 || distinct_bytes <= 2 {
         PageClass::SameOrZero
     } else if distinct_bytes >= 135 && zero_count < 24 && repeat_hits < 24 {
@@ -96,7 +84,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_zero_text_and_random_pages_accurately() {
+    fn classifies_zero_text_random_and_header_random_pages() {
         let zero = [0u8; PAGE_SIZE];
         assert_eq!(fast_classify_page(&zero).class, PageClass::SameOrZero);
 
@@ -119,7 +107,6 @@ mod tests {
         assert_eq!(est.class, PageClass::Incompressible);
         assert!(est.distinct_bytes >= 135 && est.zero_count < 24 && est.repeat_hits < 24);
 
-        // Regression test: incompressible AI/media page with a small 128-byte structured header.
         let mut header_rand = rand_page;
         header_rand[..128].fill(0x20);
         assert_eq!(

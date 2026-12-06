@@ -7,12 +7,12 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::entropy::{PageClass, fast_classify_page};
 use crate::model::SystemMemorySnapshot;
-use crate::page_store::{STORE_PAGE_SIZE, TieredPageStore};
 use crate::platform::MemoryPlatform;
 use crate::platform::linux::{read_cgroup_usage, read_self_cgroup_memory};
 use crate::policy::{AdaptiveScopeLearner, ScopeYieldClass};
+use ramtier_core::entropy::{PageClass, fast_classify_page};
+use ramtier_core::page_store::{STORE_PAGE_SIZE, TieredPageStore};
 
 const PAGE_SIZE: usize = 4096;
 const MIB: usize = 1024 * 1024;

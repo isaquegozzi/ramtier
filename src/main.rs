@@ -1,10 +1,8 @@
 mod bench;
 mod cli;
 mod config;
-mod entropy;
 mod json;
 mod model;
-mod page_store;
 mod platform;
 mod policy;
 
@@ -146,7 +144,7 @@ fn run() -> Result<(), String> {
                 ..Default::default()
             };
             eprintln!(
-                "ramtier v0.4.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
+                "ramtier v0.5.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
                 if dry_run { "dry-run" } else { "apply" },
                 cfg.user_only,
                 interval_secs,
@@ -568,7 +566,7 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.4.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v0.5.0 — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]

@@ -1,15 +1,18 @@
-//! Portable, zero-dependency, safe Rust 4 KiB tiered compressed page store.
+//! `#![no_std]` + `alloc` 4 KiB tiered compressed page store and LZ4-block codec.
 //!
-//! Serves as an executable prototype for operating systems lacking native RAM compression
-//! (such as Redox OS `memcomp:` scheme or a FreeBSD VM compressor) and lets `ramtier`
-//! benchmark end-to-end pre-filter + LZ block compression directly inside one binary.
+//! Uses `alloc::collections::BTreeMap` (requiring zero OS hash randomness) and `#![forbid(unsafe_code)]`,
+//! making it directly portable to Redox OS schemes, FreeBSD Rust prototypes, and embedded targets.
 
-use std::collections::HashMap;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::entropy::{PageClass, fast_classify_page};
 
 pub const STORE_PAGE_SIZE: usize = 4096;
-const MAX_COMPRESSED_ACCEPT: usize = 3200; // Require >= ~22% savings to keep compressed
+const MAX_COMPRESSED_ACCEPT: usize = 3200;
 
 #[derive(Debug, Clone)]
 pub enum StoredPage {
@@ -49,7 +52,7 @@ impl PageStoreStats {
 
 #[derive(Debug, Default)]
 pub struct TieredPageStore {
-    slots: HashMap<u64, StoredPage>,
+    slots: BTreeMap<u64, StoredPage>,
     pub stats: PageStoreStats,
     pub use_prefilter: bool,
 }
@@ -57,7 +60,7 @@ pub struct TieredPageStore {
 impl TieredPageStore {
     pub fn new(use_prefilter: bool) -> Self {
         Self {
-            slots: HashMap::new(),
+            slots: BTreeMap::new(),
             stats: PageStoreStats::default(),
             use_prefilter,
         }
@@ -117,6 +120,17 @@ impl TieredPageStore {
         }
     }
 
+    pub fn remove_page(&mut self, page_id: u64) -> bool {
+        if let Some(prev) = self.slots.remove(&page_id) {
+            self.stats.pages_total = self.stats.pages_total.saturating_sub(1);
+            self.stats.raw_bytes = self.stats.raw_bytes.saturating_sub(STORE_PAGE_SIZE);
+            self.stats.stored_bytes = self.stats.stored_bytes.saturating_sub(prev.stored_bytes());
+            true
+        } else {
+            false
+        }
+    }
+
     fn compress_or_bypass(&mut self, page: &[u8]) -> StoredPage {
         let compressed = lz_compress_block(page);
         if compressed.len() <= MAX_COMPRESSED_ACCEPT {
@@ -129,7 +143,7 @@ impl TieredPageStore {
     }
 }
 
-/// Pure-Rust LZ4-format raw block compressor (zero unsafe, stack-allocated 4K hash table).
+/// Pure-Rust `#![no_std]` LZ4-format raw block compressor (zero unsafe, stack-allocated 4K hash table).
 pub fn lz_compress_block(input: &[u8]) -> Vec<u8> {
     let len = input.len();
     if len < 13 {
@@ -155,7 +169,6 @@ pub fn lz_compress_block(input: &[u8]) -> Vec<u8> {
             && pos - candidate <= 65535
             && input[candidate..candidate + 4] == input[pos..pos + 4]
         {
-            // Found >= 4-byte match; extend greedily.
             let mut mlen = 4usize;
             while pos + mlen < matchlimit && input[candidate + mlen] == input[pos + mlen] {
                 mlen += 1;
@@ -186,12 +199,11 @@ pub fn lz_compress_block(input: &[u8]) -> Vec<u8> {
         }
     }
 
-    // Emit remaining trailing literals (no match offset after last literal run).
     emit_literals(&mut out, &input[anchor..], 0);
     out
 }
 
-/// Pure-Rust LZ4-format raw block decompressor (bounds-checked, zero unsafe).
+/// Pure-Rust `#![no_std]` LZ4-format raw block decompressor (bounds-checked, zero unsafe).
 pub fn lz_decompress_block(src: &[u8], dst: &mut [u8]) -> Result<(), String> {
     let mut si = 0usize;
     let mut di = 0usize;
@@ -253,7 +265,6 @@ pub fn lz_decompress_block(src: &[u8], dst: &mut [u8]) -> Result<(), String> {
         if di + mlen > dst.len() {
             return Err("match overflows destination".to_string());
         }
-        // Byte-by-byte copy handles overlapping RLE matches cleanly (e.g. offset == 1).
         for _ in 0..mlen {
             let b = dst[di - offset];
             dst[di] = b;
@@ -297,7 +308,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrips_zero_text_and_incompressible_pages_bit_exact() {
+    fn roundtrips_and_evicts_pages_bit_exact() {
         let mut store = TieredPageStore::new(true);
 
         let zero = [0u8; STORE_PAGE_SIZE];
@@ -330,5 +341,9 @@ mod tests {
         assert_eq!(out, text);
         store.load_page(3, &mut out).unwrap();
         assert_eq!(out, rand_page);
+
+        assert!(store.remove_page(2));
+        assert_eq!(store.stats.pages_total, 2);
+        assert!(store.load_page(2, &mut out).is_err());
     }
 }
