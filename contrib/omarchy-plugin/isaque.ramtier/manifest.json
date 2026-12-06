@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "isaque.ramtier",
   "name": "RamTier",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "author": "isaquegozzi",
   "license": "MIT",
   "description": "Live ZRAM compression ratio, net DRAM saved, PSI memory pressure, and tiered memory audit powered by ramtier.",

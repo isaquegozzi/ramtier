@@ -12,6 +12,7 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   property bool popupOpen: false
+  property bool insightsExpanded: false
   property bool ready: false
   property bool destroying: false
   property int restartCount: 0
@@ -19,6 +20,11 @@ BarWidget {
   property real ramUsedPct: 0
   property real ramUsedGib: 0
   property real ramTotalGib: 0
+  property real ramAvailGib: 0
+  property real cachedGib: 0
+  property real swapUsedMib: 0
+  property real swapTotalGib: 0
+
   property real zramSavedMib: 0
   property real zramOrigMib: 0
   property real zramUsedMib: 0
@@ -26,17 +32,37 @@ BarWidget {
   property real zramFragPct: 0
   property real zramHugeMib: 0
   property string zramAlg: "-"
+
   property real psiSome: 0
   property real psiFull: 0
   property bool mglruOn: false
   property bool damonAvail: false
   property int rootlessScopes: 0
-  property string compositorName: "-"
+  property string compositorName: ""
   property int learnedHighYield: 0
   property int learnedQuarantined: 0
   property string kernelName: ""
   property var findingsList: []
+  property int highFindingCount: 0
   property var ramHistory: []
+
+  // Non-overlapping proportions for the segmented tier bar (always sums to 1.0).
+  readonly property real appsFrac: ramTotalGib > 0 ? Math.max(0, Math.min(1, ramUsedGib / ramTotalGib)) : 0
+  readonly property real cacheFrac: ramTotalGib > 0 ? Math.max(0, Math.min(1 - appsFrac, cachedGib / ramTotalGib)) : 0
+  readonly property real zramFrac: ramTotalGib > 0 ? Math.max(0, Math.min(0.35, (zramUsedMib / 1024.0) / ramTotalGib)) : 0
+  readonly property real freeGib: Math.max(0, ramTotalGib - ramUsedGib - Math.min(cachedGib, Math.max(0, ramTotalGib - ramUsedGib)))
+
+  // Harmonious theme-derived accents (softened from shell palette so they follow every Omarchy theme).
+  readonly property color fg: Commons.Color.popups.text
+  readonly property color mutedFg: Qt.rgba(fg.r, fg.g, fg.b, 0.62)
+  readonly property color dimFg: Qt.rgba(fg.r, fg.g, fg.b, 0.42)
+  readonly property color cardBg: Qt.rgba(fg.r, fg.g, fg.b, 0.045)
+  readonly property color cardBorder: Qt.rgba(fg.r, fg.g, fg.b, 0.11)
+  readonly property color trackBg: Qt.rgba(fg.r, fg.g, fg.b, 0.10)
+  readonly property color accentCol: Commons.Color.accent
+  readonly property color urgentCol: Commons.Color.urgent
+  readonly property color cacheCol: "#e0af68"
+  readonly property color zramCol: "#9ece6a"
 
   readonly property string ramtierBin: Quickshell.env("HOME") + "/.local/bin/ramtier"
 
@@ -50,7 +76,30 @@ BarWidget {
   }
 
   function plain(val) {
-    return String(val || "").replace(/[<>]/g, "").slice(0, 140)
+    return String(val || "").replace(/[<>]/g, "").slice(0, 120)
+  }
+
+  function fmtMem(mibVal) {
+    if (mibVal >= 1024) {
+      return Commons.I18n.formatNumber(mibVal / 1024.0, 1) + " GiB"
+    }
+    if (mibVal >= 10) {
+      return Commons.I18n.formatNumber(mibVal, 0) + " MiB"
+    }
+    return Commons.I18n.formatNumber(mibVal, 1) + " MiB"
+  }
+
+  function shortTitle(id, fallback) {
+    switch (id) {
+      case "ZRAM_DISK_LRU_INVERSION": return "ZRAM + swapfile LRU inversion risk"
+      case "ZRAM_RECOMP_UNUSED": return "2-stage ZRAM recompression unused"
+      case "ZRAM_INCOMPRESSIBLE_PAGES": return "Incompressible huge_pages in ZRAM"
+      case "ZRAM_FRAGMENTATION": return "High zsmalloc fragmentation"
+      case "DAMON_AVAILABLE": return "Kernel DAMON available (inactive)"
+      case "PROACTIVE_BG_SCOPES": return "Background scopes eligible for tiering"
+      case "DOUBLE_COMPRESSION": return "ZRAM + Zswap double compression"
+      default: return plain(fallback)
+    }
   }
 
   function ingestLine(line) {
@@ -67,13 +116,17 @@ BarWidget {
     root.ramUsedPct = Number(data.mem_used_pct) || 0
     root.ramUsedGib = (Number(data.mem_used) || 0) / gib
     root.ramTotalGib = (Number(data.mem_total) || 0) / gib
+    root.ramAvailGib = (Number(data.mem_available) || 0) / gib
+    root.cachedGib = (Number(data.cached_bytes) || 0) / gib
+    root.swapUsedMib = (Number(data.swap_used) || 0) / mib
+    root.swapTotalGib = (Number(data.swap_total) || 0) / gib
     root.zramSavedMib = Math.max(0, (Number(data.zram_net_saved_bytes) || 0) / mib)
     root.psiSome = Number(data.psi_some_avg10) || 0
     root.psiFull = Number(data.psi_full_avg10) || 0
     root.mglruOn = !!data.mglru_enabled
     root.damonAvail = !!data.damon_available
     root.rootlessScopes = Number(data.rootless_reclaim_scopes) || 0
-    root.compositorName = plain(data.compositor || "-")
+    root.compositorName = plain(data.compositor || "")
     root.learnedHighYield = Number(data.learned_high_yield) || 0
     root.learnedQuarantined = Number(data.learned_incompressible) || 0
 
@@ -88,19 +141,24 @@ BarWidget {
     }
 
     var nextFindings = []
+    var hiCount = 0
     if (Array.isArray(data.findings)) {
       var limit = Math.min(data.findings.length, 4)
       for (var i = 0; i < limit; i++) {
         var f = data.findings[i]
         if (f && typeof f === "object") {
+          var sev = plain(f.severity || "INFO")
+          if (sev === "HIGH") hiCount += 1
           nextFindings.push({
-            severity: plain(f.severity || "INFO"),
-            title: plain(f.title || "")
+            severity: sev,
+            title: shortTitle(plain(f.id || ""), f.title || "")
           })
         }
       }
     }
     root.findingsList = nextFindings
+    root.highFindingCount = hiCount
+
     var nextHist = root.ramHistory.slice(-19)
     nextHist.push(Math.max(2, Math.min(100, root.ramUsedPct)))
     root.ramHistory = nextHist
@@ -144,7 +202,7 @@ BarWidget {
     active: root.psiSome >= 15.0
     text: {
       if (!root.ready) return "󰍛 --"
-      if (root.zramSavedMib >= 10) {
+      if (root.zramSavedMib >= 16) {
         return strings.t("barSaved").arg(Commons.I18n.formatNumber(Math.round(root.zramSavedMib), 0))
       }
       return strings.t("barPct").arg(Commons.I18n.formatNumber(Math.round(root.ramUsedPct), 0))
@@ -153,9 +211,9 @@ BarWidget {
       if (!root.ready) return strings.t("tooltipLoading")
       return plain(
         strings.t("tooltip")
+          .arg(Commons.I18n.formatNumber(root.ramUsedPct, 0))
           .arg(Commons.I18n.formatNumber(Math.round(root.zramSavedMib), 0))
           .arg(Commons.I18n.formatNumber(root.zramRatio, 1))
-          .arg(Commons.I18n.formatNumber(root.ramUsedPct, 0))
           .arg(Commons.I18n.formatNumber(root.psiSome, 1))
       )
     }
@@ -169,207 +227,581 @@ BarWidget {
     }
   }
 
+  component MetricRow: Item {
+    property color dotColor: "transparent"
+    property bool showDot: true
+    property string labelText: ""
+    property string subText: ""
+    property string valueText: ""
+    property color valueColor: root.fg
+    property bool boldValue: false
+
+    width: parent ? parent.width : 0
+    height: Style.space(20)
+
+    Row {
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(8)
+
+      Rectangle {
+        width: 7
+        height: 7
+        radius: 3.5
+        anchors.verticalCenter: parent.verticalCenter
+        color: showDot ? dotColor : "transparent"
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: labelText
+        color: showDot ? root.fg : root.mutedFg
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Text {
+        visible: subText.length > 0
+        textFormat: Text.PlainText
+        text: subText
+        color: root.dimFg
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+
+    Text {
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: valueText
+      color: valueColor
+      font.family: Style.font.family
+      font.pixelSize: Style.font.body
+      font.bold: boldValue
+    }
+  }
+
+  component StatusChip: Rectangle {
+    property string label: ""
+    property bool activeChip: false
+    property color chipDot: activeChip ? root.zramCol : root.dimFg
+
+    height: Style.space(22)
+    width: chipRow.implicitWidth + Style.space(14)
+    radius: height / 2
+    color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, activeChip ? 0.09 : 0.04)
+    border.width: 1
+    border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, activeChip ? 0.18 : 0.08)
+
+    Row {
+      id: chipRow
+      anchors.centerIn: parent
+      spacing: Style.space(5)
+
+      Rectangle {
+        width: 6
+        height: 6
+        radius: 3
+        anchors.verticalCenter: parent.verticalCenter
+        color: chipDot
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: label
+        color: activeChip ? root.fg : root.mutedFg
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+    }
+  }
+
   PopupCard {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentWidth: popup.fittedContentWidth(Style.space(368))
     contentHeight: popup.fittedContentHeight(contentColumn.implicitHeight)
 
     Column {
       id: contentColumn
       width: parent.width
-      spacing: Style.space(6)
+      spacing: Style.space(10)
 
-      Text {
+      // ── 1. Clean Top Header ─────────────────────────────────────────
+      Item {
         width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("title")
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.subtitle
-        font.bold: true
+        height: Style.space(22)
+
+        Row {
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: "󰍛"
+            color: root.accentCol
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("title")
+            color: root.fg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+            anchors.verticalCenter: parent.verticalCenter
+          }
+        }
+
+        Rectangle {
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          height: Style.space(20)
+          width: badgeText.implicitWidth + Style.space(14)
+          radius: height / 2
+          color: root.cardBg
+          border.width: 1
+          border.color: root.cardBorder
+
+          Text {
+            id: badgeText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: root.zramAlg + (root.compositorName.length > 0 ? " · " + root.compositorName : "")
+            color: root.mutedFg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
       }
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: root.kernelName
-        visible: root.kernelName.length > 0
-        color: Commons.Color.accent
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-      }
-
+      // ── 2. Hero Card: 3 KPI Tiles + Segmented Tier Bar ──────────────
       Rectangle {
         width: parent.width
-        height: 1
-        color: Commons.Color.popups.text
-        opacity: 0.14
-      }
+        implicitHeight: heroCol.implicitHeight + Style.space(24)
+        radius: 10
+        color: root.cardBg
+        border.width: 1
+        border.color: root.cardBorder
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("ramLine")
-          .arg(Commons.I18n.formatNumber(root.ramUsedPct, 1))
-          .arg(Commons.I18n.formatNumber(root.ramUsedGib, 1))
-          .arg(Commons.I18n.formatNumber(root.ramTotalGib, 1))
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.body
-      }
+        Column {
+          id: heroCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(12)
+          spacing: Style.space(12)
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("zramLine")
-          .arg(root.zramAlg)
-          .arg(Commons.I18n.formatNumber(root.zramOrigMib, 0))
-          .arg(Commons.I18n.formatNumber(root.zramUsedMib, 0))
-          .arg(Commons.I18n.formatNumber(root.zramRatio, 2))
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.body
-      }
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("zramSaved")
-          .arg(Commons.I18n.formatNumber(root.zramSavedMib, 0))
-          .arg(Commons.I18n.formatNumber(root.zramFragPct, 1))
-        color: Commons.Color.accent
-        font.family: Style.font.family
-        font.pixelSize: Style.font.body
-        font.bold: true
-      }
+            // KPI 1: Memory %
+            Column {
+              width: (parent.width - Style.space(16)) / 3
+              spacing: Style.space(2)
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("hugeLine").arg(Commons.I18n.formatNumber(root.zramHugeMib, 1))
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        opacity: 0.85
-      }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: Commons.I18n.formatNumber(Math.round(root.ramUsedPct), 0) + "%"
+                color: root.ramUsedPct >= 85 ? root.urgentCol : root.fg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.title
+                font.bold: true
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: strings.t("kpiRam")
+                color: root.mutedFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: Commons.I18n.formatNumber(root.ramUsedGib, 1) + " / " + Commons.I18n.formatNumber(root.ramTotalGib, 1) + "G"
+                color: root.dimFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+            }
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("psiLine")
-          .arg(Commons.I18n.formatNumber(root.psiSome, 1))
-          .arg(Commons.I18n.formatNumber(root.psiFull, 1))
-        color: root.psiSome >= 15.0 ? Commons.Color.urgent : Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-      }
+            // KPI 2: ZRAM Ratio & Saved
+            Column {
+              width: (parent.width - Style.space(16)) / 3
+              spacing: Style.space(2)
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("subsystemsLine")
-          .arg(root.mglruOn ? strings.t("yes") : strings.t("no"))
-          .arg(root.damonAvail ? strings.t("avail") : strings.t("no"))
-          .arg(Commons.I18n.formatNumber(root.rootlessScopes, 0))
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        opacity: 0.8
-      }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: root.zramRatio > 0 ? Commons.I18n.formatNumber(root.zramRatio, 2) + "×" : "—"
+                color: root.zramCol
+                font.family: Style.font.family
+                font.pixelSize: Style.font.title
+                font.bold: true
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: strings.t("kpiZram")
+                color: root.mutedFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: strings.t("savedShort").arg(Commons.I18n.formatNumber(Math.round(root.zramSavedMib), 0))
+                color: root.zramSavedMib >= 1 ? root.zramCol : root.dimFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+            }
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("learnerLine")
-          .arg(root.compositorName)
-          .arg(Commons.I18n.formatNumber(root.learnedHighYield, 0))
-          .arg(Commons.I18n.formatNumber(root.learnedQuarantined, 0))
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        opacity: 0.8
-      }
+            // KPI 3: PSI Pressure
+            Column {
+              width: (parent.width - Style.space(16)) / 3
+              spacing: Style.space(2)
 
-      Text {
-        width: parent.width
-        visible: root.ramHistory.length > 1
-        textFormat: Text.PlainText
-        text: strings.t("historyLabel")
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        opacity: 0.7
-      }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: Commons.I18n.formatNumber(root.psiSome, root.psiSome >= 10 ? 0 : 1) + "%"
+                color: root.psiSome >= 15 ? root.urgentCol : root.fg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.title
+                font.bold: true
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: strings.t("kpiPsi")
+                color: root.mutedFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                textFormat: Text.PlainText
+                text: root.psiSome >= 15 ? strings.t("psiHigh") : (root.psiSome >= 2 ? strings.t("psiMild") : strings.t("psiCalm"))
+                color: root.psiSome >= 15 ? root.urgentCol : root.dimFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
 
-      Row {
-        width: parent.width
-        height: Style.space(26)
-        visible: root.ramHistory.length > 1
-        spacing: 2
+          // Horizontal Segmented Memory Tier Bar
+          Rectangle {
+            width: parent.width
+            height: 8
+            radius: 4
+            color: root.trackBg
+            clip: true
 
-        Repeater {
-          model: root.ramHistory
-          Item {
-            width: Math.max(4, Math.floor((contentColumn.width - 40) / 20))
-            height: parent.height
+            Row {
+              anchors.fill: parent
+              spacing: 2
 
-            Rectangle {
-              anchors.bottom: parent.bottom
-              width: parent.width
-              height: Math.max(2, Math.round(parent.height * (modelData / 100.0)))
-              radius: 2
-              color: modelData >= 85 ? Commons.Color.urgent : Commons.Color.accent
-              opacity: 0.85
+              Rectangle {
+                height: parent.height
+                width: Math.max(0, Math.round(parent.width * Math.max(0, root.appsFrac - root.zramFrac)))
+                radius: 3
+                color: root.accentCol
+              }
+
+              Rectangle {
+                height: parent.height
+                visible: root.zramFrac > 0.002
+                width: Math.max(4, Math.round(parent.width * root.zramFrac))
+                radius: 3
+                color: root.zramCol
+              }
+
+              Rectangle {
+                height: parent.height
+                visible: root.cacheFrac > 0.005
+                width: Math.max(0, Math.round(parent.width * root.cacheFrac))
+                radius: 3
+                color: root.cacheCol
+              }
             }
           }
         }
       }
 
+      // ── 3. Tabular Memory Breakdown Card ────────────────────────────
       Rectangle {
         width: parent.width
-        height: 1
-        color: Commons.Color.popups.text
-        opacity: 0.14
-      }
+        implicitHeight: tableCol.implicitHeight + Style.space(20)
+        radius: 10
+        color: root.cardBg
+        border.width: 1
+        border.color: root.cardBorder
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: root.findingsList.length > 0
-          ? strings.t("findingsHeader").arg(Commons.I18n.formatNumber(root.findingsList.length, 0))
-          : strings.t("findingsNone")
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        font.bold: true
-      }
+        Column {
+          id: tableCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(10)
+          spacing: Style.space(4)
 
-      Repeater {
-        model: root.findingsList
-        Text {
-          width: contentColumn.width
-          wrapMode: Text.WordWrap
-          textFormat: Text.PlainText
-          text: "[" + modelData.severity + "] " + modelData.title
-          color: modelData.severity === "HIGH" ? Commons.Color.urgent : Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          opacity: 0.9
+          MetricRow {
+            dotColor: root.accentCol
+            labelText: strings.t("rowApps")
+            valueText: Commons.I18n.formatNumber(root.ramUsedGib, 1) + " GiB"
+          }
+
+          MetricRow {
+            dotColor: root.cacheCol
+            labelText: strings.t("rowCache")
+            valueText: Commons.I18n.formatNumber(root.cachedGib, 1) + " GiB"
+          }
+
+          MetricRow {
+            dotColor: root.trackBg
+            labelText: strings.t("rowFree")
+            valueText: root.fmtMem(root.freeGib * 1024.0)
+          }
+
+          MetricRow {
+            showDot: false
+            labelText: strings.t("rowTotal")
+            valueText: Commons.I18n.formatNumber(root.ramTotalGib, 1) + " GiB"
+            valueColor: root.mutedFg
+          }
+
+          Rectangle {
+            width: parent.width
+            height: 1
+            color: root.cardBorder
+          }
+
+          MetricRow {
+            dotColor: root.zramCol
+            labelText: strings.t("rowZramOrig")
+            subText: "→ " + root.fmtMem(root.zramUsedMib)
+            valueText: root.fmtMem(root.zramOrigMib)
+            valueColor: root.zramCol
+            boldValue: true
+          }
+
+          MetricRow {
+            dotColor: root.zramHugeMib >= 32 ? root.urgentCol : root.dimFg
+            labelText: strings.t("rowHuge")
+            valueText: root.fmtMem(root.zramHugeMib)
+            valueColor: root.zramHugeMib >= 32 ? root.urgentCol : root.mutedFg
+          }
+
+          MetricRow {
+            dotColor: root.dimFg
+            labelText: strings.t("rowSwap")
+            subText: strings.t("rowOf").arg(Commons.I18n.formatNumber(root.swapTotalGib, 1))
+            valueText: root.fmtMem(root.swapUsedMib)
+            valueColor: root.mutedFg
+          }
         }
       }
 
-      Text {
+      // ── 4. Engine Chips + Compact 60s Trend Card ────────────────────
+      Rectangle {
         width: parent.width
-        textFormat: Text.PlainText
-        text: strings.t("footerHint")
-        color: Commons.Color.popups.text
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        opacity: 0.55
+        implicitHeight: engineCol.implicitHeight + Style.space(18)
+        radius: 10
+        color: root.cardBg
+        border.width: 1
+        border.color: root.cardBorder
+
+        Column {
+          id: engineCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(9)
+          spacing: Style.space(8)
+
+          Flow {
+            width: parent.width
+            spacing: Style.space(6)
+
+            StatusChip {
+              label: strings.t("chipMglru")
+              activeChip: root.mglruOn
+            }
+            StatusChip {
+              label: strings.t("chipDamon")
+              activeChip: root.damonAvail
+              chipDot: root.damonAvail ? root.accentCol : root.dimFg
+            }
+            StatusChip {
+              label: strings.t("chipRootless").arg(Commons.I18n.formatNumber(root.rootlessScopes, 0))
+              activeChip: root.rootlessScopes > 0
+              chipDot: root.accentCol
+            }
+            StatusChip {
+              label: strings.t("chipFrag").arg(Commons.I18n.formatNumber(root.zramFragPct, 1))
+              activeChip: root.zramFragPct >= 8.0
+              chipDot: root.zramFragPct >= 8.0 ? root.cacheCol : root.dimFg
+            }
+          }
+
+          // Smooth subtle 60s trend strip (only shown once 2+ samples arrive)
+          Column {
+            width: parent.width
+            visible: root.ramHistory.length > 1
+            spacing: Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("historyLabel")
+              color: root.dimFg
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+
+            Row {
+              width: parent.width
+              height: Style.space(22)
+              spacing: 2
+
+              Repeater {
+                model: root.ramHistory
+                Item {
+                  width: Math.max(4, Math.floor((engineCol.width - 38) / 20))
+                  height: parent.height
+
+                  Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: Math.max(3, Math.round(parent.height * (modelData / 100.0)))
+                    radius: 2
+                    color: modelData >= 85 ? root.urgentCol : root.accentCol
+                    opacity: 0.78
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // ── 5. Collapsible Audit Insights Accordion (1 calm row default) ─
+      Rectangle {
+        width: parent.width
+        implicitHeight: insightsCol.implicitHeight + Style.space(16)
+        radius: 10
+        color: root.cardBg
+        border.width: 1
+        border.color: root.cardBorder
+
+        Column {
+          id: insightsCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(8)
+          spacing: Style.space(6)
+
+          Item {
+            width: parent.width
+            height: Style.space(22)
+
+            Row {
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(7)
+
+              Rectangle {
+                width: 7
+                height: 7
+                radius: 3.5
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.highFindingCount > 0 ? root.urgentCol : (root.findingsList.length > 0 ? root.cacheCol : root.zramCol)
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.findingsList.length > 0 ? strings.t("insightsLabel") : strings.t("insightsAllGood")
+                color: root.fg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            Row {
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              visible: root.findingsList.length > 0
+
+              Text {
+                visible: root.highFindingCount > 0
+                textFormat: Text.PlainText
+                text: strings.t("insightsHigh").arg(Commons.I18n.formatNumber(root.highFindingCount, 0))
+                color: root.urgentCol
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.insightsExpanded ? "▾" : "▸"
+                color: root.mutedFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: if (root.findingsList.length > 0) root.insightsExpanded = !root.insightsExpanded
+            }
+          }
+
+          Repeater {
+            model: root.insightsExpanded ? root.findingsList : []
+            Row {
+              width: insightsCol.width
+              spacing: Style.space(7)
+
+              Rectangle {
+                width: 6
+                height: 6
+                radius: 3
+                y: Style.space(5)
+                color: modelData.severity === "HIGH" ? root.urgentCol : (modelData.severity === "MEDIUM" ? root.cacheCol : root.accentCol)
+              }
+
+              Text {
+                width: insightsCol.width - Style.space(15)
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: modelData.title
+                color: root.mutedFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+        }
       }
     }
   }
