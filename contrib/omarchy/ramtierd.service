@@ -1,0 +1,22 @@
+[Unit]
+Description=ramtier proactive tiered RAM compression & cgroup reclaim daemon
+After=swap.target local-fs.target
+
+[Service]
+Type=simple
+# Default starts in --dry-run for safe observation. Switch to --apply when validated.
+ExecStart=/usr/local/bin/ramtier daemon --dry-run --interval 5
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+OOMScoreAdjust=-500
+MemoryMax=32M
+NoNewPrivileges=true
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/cgroup/user.slice /sys/block
+
+[Install]
+WantedBy=multi-user.target

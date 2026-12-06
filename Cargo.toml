@@ -1,0 +1,20 @@
+[package]
+name = "ramtier"
+version = "0.1.0"
+edition = "2024"
+description = "Proactive tiered memory compression, cgroup reclaim, and benchmarking toolkit for Linux desktops (built with Omarchy in mind)"
+license = "MIT"
+readme = "README.md"
+keywords = ["linux", "zram", "zswap", "memory", "omarchy"]
+categories = ["os::linux-apis", "command-line-utilities"]
+
+[[bin]]
+name = "ramtier"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
