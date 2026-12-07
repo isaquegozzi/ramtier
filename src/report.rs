@@ -116,7 +116,7 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
 <div class="wrap">
   <header>
     <div>
-      <h1>ramtier v0.6.0 — Tiered Memory Audit &amp; Benchmarks</h1>
+      <h1>ramtier v0.7.0 — Tiered Memory Audit &amp; Benchmarks</h1>
       <div class="meta">{} {} · {} CPUs · Compositor: {} · MGLRU: {} · DAMON: {}</div>
     </div>
     <div class="meta">github.com/isaquegozzi/ramtier</div>

@@ -166,7 +166,7 @@ fn run() -> Result<(), String> {
                 ..Default::default()
             };
             eprintln!(
-                "ramtier v0.6.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
+                "ramtier v0.7.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
                 if dry_run { "dry-run" } else { "apply" },
                 cfg.user_only,
                 interval_secs,
@@ -588,7 +588,7 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.6.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v0.7.0 — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]

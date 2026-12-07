@@ -1,9 +1,11 @@
 [package]
 name = "ramtier-core"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-description = "Zero-dependency #![no_std] 4 KiB page entropy pre-filter, LZ4-block codec, and tiered compressed page store (portable to Linux, FreeBSD, and Redox OS)"
+description = "Zero-dependency #![no_std] 4 KiB page entropy pre-filter, LZ4+Huffman 2-stage codec, and 4-tier compressed page store (portable to Linux, FreeBSD, and Redox OS)"
 license = "MIT"
+repository = "https://github.com/isaquegozzi/ramtier"
+documentation = "https://docs.rs/ramtier-core"
 readme = "README.md"
 keywords = ["no-std", "compression", "lz4", "memory", "redox"]
 categories = ["no-std", "compression", "memory-management"]

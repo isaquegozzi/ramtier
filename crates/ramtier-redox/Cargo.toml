@@ -1,0 +1,11 @@
+[package]
+name = "ramtier-redox"
+version = "0.7.0"
+edition = "2024"
+description = "Redox OS memcomp: scheme prototype built on #![no_std] ramtier-core (4-tier compressed RAM pager with backing spill)"
+license = "MIT"
+repository = "https://github.com/isaquegozzi/ramtier"
+readme = "README.md"
+
+[dependencies]
+ramtier-core = { path = "../ramtier-core" }

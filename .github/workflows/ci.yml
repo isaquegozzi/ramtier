@@ -20,7 +20,7 @@ jobs:
         run: cargo check -p ramtier-core --no-default-features
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit tests (workspace)
+      - name: Unit tests (workspace including ramtier-redox)
         run: cargo test --workspace --all-targets
       - name: Build release binary & C FFI staticlib
         run: cargo build --workspace --release && ls -lh target/release/ramtier target/release/libramtier_ffi.a
@@ -33,3 +33,7 @@ jobs:
             -lpthread -ldl -lm \
             -o /tmp/ramtier-ffi-smoke
           /tmp/ramtier-ffi-smoke
+      - name: Build and run FreeBSD md(4)-style C99 pager prototype
+        run: make -C examples/freebsd-mdcomp test && make -C examples/freebsd-mdcomp clean
+      - name: Verify crates.io package list for ramtier-core
+        run: cargo package -p ramtier-core --list --allow-dirty

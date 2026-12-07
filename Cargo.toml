@@ -1,13 +1,14 @@
 [workspace]
-members = [".", "crates/ramtier-core", "crates/ramtier-ffi"]
+members = [".", "crates/ramtier-core", "crates/ramtier-ffi", "crates/ramtier-redox"]
 resolver = "3"
 
 [package]
 name = "ramtier"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Proactive tiered memory compression, cgroup reclaim, and benchmarking toolkit for Linux desktops (built with Omarchy in mind)"
 license = "MIT"
+repository = "https://github.com/isaquegozzi/ramtier"
 readme = "README.md"
 keywords = ["linux", "zram", "zswap", "memory", "omarchy"]
 categories = ["os::linux-apis", "command-line-utilities"]

@@ -27,6 +27,9 @@
   "insightsLabel": "Diagnóstico",
   "insightsHigh": "%1 críticos",
   "insightsAllGood": "Tudo otimizado",
+  "topAppsHeader": "Principais Apps",
+  "btnReport": "Relatório HTML",
+  "btnPlan": "Simular Plano",
   "barSaved": "󰍛 +%1M",
   "barPct": "󰍛 %1%"
 }

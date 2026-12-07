@@ -44,6 +44,7 @@ BarWidget {
   property string kernelName: ""
   property var findingsList: []
   property int highFindingCount: 0
+  property var topScopesList: []
   property var ramHistory: []
 
   // Non-overlapping proportions for the segmented tier bar (always sums to 1.0).
@@ -102,6 +103,15 @@ BarWidget {
     }
   }
 
+  function cleanScopeName(rawName) {
+    var s = plain(rawName)
+    s = s.replace(/\.scope$/, "").replace(/\.service$/, "")
+    s = s.replace(/^app-/, "").replace(/^omarchy-/, "")
+    s = s.replace(/-\d+$/, "")
+    if (s.length > 22) s = s.slice(0, 21) + "…"
+    return s
+  }
+
   function ingestLine(line) {
     var raw = String(line || "")
     if (!raw || raw.length > 65536) return
@@ -158,6 +168,23 @@ BarWidget {
     }
     root.findingsList = nextFindings
     root.highFindingCount = hiCount
+
+    var nextScopes = []
+    if (Array.isArray(data.top_scopes)) {
+      var sLimit = Math.min(data.top_scopes.length, 3)
+      for (var si = 0; si < sLimit; si++) {
+        var sc = data.top_scopes[si]
+        if (sc && typeof sc === "object") {
+          nextScopes.push({
+            label: cleanScopeName(sc.name || ""),
+            focusState: plain(sc.state || "bg"),
+            memMib: (Number(sc.mem_bytes) || 0) / mib,
+            swapMib: (Number(sc.swap_bytes) || 0) / mib
+          })
+        }
+      }
+    }
+    root.topScopesList = nextScopes
 
     var nextHist = root.ramHistory.slice(-19)
     nextHist.push(Math.max(2, Math.min(100, root.ramUsedPct)))
@@ -799,6 +826,111 @@ BarWidget {
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
               }
+            }
+          }
+        }
+      }
+
+      // ── 6. Top 3 App Scopes Card (cgroup v2 app.slice) ──────────────
+      Rectangle {
+        width: parent.width
+        visible: root.topScopesList.length > 0
+        implicitHeight: scopesCol.implicitHeight + Style.space(18)
+        radius: 10
+        color: root.cardBg
+        border.width: 1
+        border.color: root.cardBorder
+
+        Column {
+          id: scopesCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(9)
+          spacing: Style.space(4)
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("topAppsHeader")
+            color: root.dimFg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          Repeater {
+            model: root.topScopesList
+            MetricRow {
+              dotColor: modelData.focusState === "focused" ? root.accentCol : (modelData.focusState === "visible" ? root.zramCol : root.dimFg)
+              labelText: modelData.label
+              subText: modelData.swapMib >= 1 ? ("+" + root.fmtMem(modelData.swapMib) + " swp") : ""
+              valueText: root.fmtMem(modelData.memMib)
+              valueColor: modelData.focusState === "focused" ? root.fg : root.mutedFg
+            }
+          }
+        }
+      }
+
+      // ── 7. Clean 1-Click Action Pills ───────────────────────────────
+      Row {
+        width: parent.width
+        spacing: Style.space(8)
+
+        Rectangle {
+          width: (parent.width - Style.space(8)) / 2
+          height: Style.space(28)
+          radius: 8
+          color: repArea.containsMouse ? Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.20) : root.cardBg
+          border.width: 1
+          border.color: repArea.containsMouse ? root.accentCol : root.cardBorder
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "󰄨  " + strings.t("btnReport")
+            color: root.fg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          MouseArea {
+            id: repArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              root.bar.run("$HOME/.local/bin/ramtier report --out /tmp/ramtier-report.html && xdg-open /tmp/ramtier-report.html")
+              root.popupOpen = false
+            }
+          }
+        }
+
+        Rectangle {
+          width: (parent.width - Style.space(8)) / 2
+          height: Style.space(28)
+          radius: 8
+          color: planArea.containsMouse ? Qt.rgba(root.zramCol.r, root.zramCol.g, root.zramCol.b, 0.20) : root.cardBg
+          border.width: 1
+          border.color: planArea.containsMouse ? root.zramCol : root.cardBorder
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "󰍉  " + strings.t("btnPlan")
+            color: root.fg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          MouseArea {
+            id: planArea
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              root.bar.run("omarchy-notification-send 'RamTier' \"$($HOME/.local/bin/ramtier plan --dry-run | head -n 5)\"")
             }
           }
         }

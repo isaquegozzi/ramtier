@@ -27,6 +27,9 @@
   "insightsLabel": "Audit insights",
   "insightsHigh": "%1 high",
   "insightsAllGood": "All checks healthy",
+  "topAppsHeader": "Top Apps",
+  "btnReport": "HTML Report",
+  "btnPlan": "Check Plan",
   "barSaved": "󰍛 +%1M",
   "barPct": "󰍛 %1%"
 }
