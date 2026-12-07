@@ -60,6 +60,41 @@ int main(void) {
     assert(memcmp(out, text, RAMTIER_PAGE_SIZE) == 0);
 
     ramtier_store_free(store);
-    printf("ramtier-ffi C smoke test PASSED (stored=%zu bytes, evicted=%zu)\n", st.stored_bytes, evicted);
+
+    /* Test 64 KiB Entropy-Gated Large Folio C99 ABI (4 zero + 8 text + 4 random sub-pages). */
+    static uint8_t folio_src[16 * RAMTIER_PAGE_SIZE];
+    static uint8_t folio_out[16 * RAMTIER_PAGE_SIZE];
+    for (size_t s = 0; s < 16; s++) {
+        uint8_t *dst = folio_src + s * RAMTIER_PAGE_SIZE;
+        if (s % 4 == 0) {
+            memcpy(dst, zero, RAMTIER_PAGE_SIZE);
+        } else if (s % 4 == 3) {
+            memcpy(dst, randp, RAMTIER_PAGE_SIZE);
+        } else {
+            memcpy(dst, text, RAMTIER_PAGE_SIZE);
+            dst[0] = (uint8_t)('A' + s);
+        }
+    }
+
+    RamtierFolio *folio = ramtier_folio_compress(folio_src, sizeof(folio_src), false);
+    assert(folio != NULL);
+    RamtierFolioInfo fi1;
+    assert(ramtier_folio_info(folio, &fi1) == 0);
+    assert(fi1.folio_bytes == sizeof(folio_src));
+    assert(fi1.same_subpages == 4);
+    assert(fi1.bypass_subpages == 4);
+    assert(!fi1.is_dense);
+
+    (void)ramtier_folio_upgrade_dense(folio);
+    RamtierFolioInfo fi2;
+    assert(ramtier_folio_info(folio, &fi2) == 0);
+    assert(fi2.stored_bytes <= fi1.stored_bytes);
+
+    assert(ramtier_folio_decompress(folio, folio_out, sizeof(folio_out)) == 0);
+    assert(memcmp(folio_out, folio_src, sizeof(folio_src)) == 0);
+    ramtier_folio_free(folio);
+
+    printf("ramtier-ffi C smoke test PASSED (stored=%zu bytes, evicted=%zu, folio64k=%zu bytes)\n",
+           st.stored_bytes, evicted, fi2.stored_bytes);
     return 0;
 }

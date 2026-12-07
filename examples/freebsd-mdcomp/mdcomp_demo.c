@@ -110,6 +110,36 @@ int main(void) {
            evicted, st3.pages_total, st3.stored_bytes / 1024,
            (double)st3.raw_bytes / (double)st3.stored_bytes);
 
+    /* Phase 4: Entropy-Gated 64 KiB Large Folio swap (8 desktop + 4 zero + 4 incompressible). */
+    const size_t folio_len = 16 * RAMTIER_PAGE_SIZE;
+    uint8_t *folio_src = (uint8_t *)malloc(folio_len);
+    uint8_t *folio_out = (uint8_t *)malloc(folio_len);
+    assert(folio_src != NULL && folio_out != NULL);
+    for (uint32_t s = 0; s < 16; s++) {
+        uint8_t *dst = folio_src + (size_t)s * RAMTIER_PAGE_SIZE;
+        if (s % 4 == 2) {
+            memset(dst, 0, RAMTIER_PAGE_SIZE);
+        } else if (s % 4 == 3) {
+            fill_incompressible_page(dst, 1000 + s);
+        } else {
+            fill_desktop_page(dst, 1000 + s);
+        }
+    }
+    RamtierFolio *folio = ramtier_folio_compress(folio_src, folio_len, false);
+    assert(folio != NULL);
+    size_t folio_saved = ramtier_folio_upgrade_dense(folio);
+    RamtierFolioInfo fi;
+    assert(ramtier_folio_info(folio, &fi) == 0);
+    assert(fi.same_subpages == 4 && fi.bypass_subpages == 4 && fi.is_dense);
+    assert(ramtier_folio_decompress(folio, folio_out, folio_len) == 0);
+    assert(memcmp(folio_out, folio_src, folio_len) == 0);
+    printf("Large Folio (64K gated) : raw=64 KiB -> stored=%zu KiB (%.2f:1, dense_saved=%zu B, same=%zu, bypass=%zu) [BIT-EXACT OK]\n",
+           fi.stored_bytes / 1024, (double)fi.folio_bytes / (double)fi.stored_bytes,
+           folio_saved, fi.same_subpages, fi.bypass_subpages);
+    ramtier_folio_free(folio);
+    free(folio_out);
+    free(folio_src);
+
     ramtier_store_free(store);
     free(orig);
     return 0;

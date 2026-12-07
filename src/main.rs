@@ -56,6 +56,10 @@ fn run() -> Result<(), String> {
             print_usage();
             Ok(())
         }
+        "-V" | "--version" | "version" => {
+            println!("ramtier {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "audit" => {
             let platform = host_platform();
             let as_json = args.iter().any(|a| a == "--json");
@@ -165,7 +169,8 @@ fn run() -> Result<(), String> {
                 ..Default::default()
             };
             eprintln!(
-                "ramtier v0.9.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
+                "ramtier v{} daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
+                env!("CARGO_PKG_VERSION"),
                 if dry_run { "dry-run" } else { "apply" },
                 cfg.user_only,
                 interval_secs,
@@ -615,7 +620,7 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.9.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v{} — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]
@@ -664,6 +669,10 @@ USAGE:
       Generate shell completion script.
 
   ramtier watch [--interval SECS]
-      Live terminal dashboard of memory tiers and top app scopes."
+      Live terminal dashboard of memory tiers and top app scopes.
+
+  ramtier --version | -V
+      Print version information.",
+        env!("CARGO_PKG_VERSION")
     );
 }

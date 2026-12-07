@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach assets to (e.g. v1.0.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch_label: linux-x86_64
+          - os: ubuntu-24.04-arm
+            arch_label: linux-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release workspace
+        run: cargo build --workspace --release
+      - name: Run C99 FFI smoke test & FreeBSD mdcomp prototype
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror \
+            -Icrates/ramtier-ffi/include \
+            crates/ramtier-ffi/tests/smoke.c \
+            target/release/libramtier_ffi.a \
+            -lpthread -ldl -lm \
+            -o /tmp/ramtier-ffi-smoke
+          /tmp/ramtier-ffi-smoke
+          make -C examples/freebsd-mdcomp test
+          make -C examples/freebsd-mdcomp clean
+      - name: Package release archive
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          PKG="ramtier-${TAG}-${ARCH_LABEL}"
+          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib" "dist/${PKG}/include" "dist/${PKG}/share/man/man1" "dist/${PKG}/contrib"
+          install -m755 target/release/ramtier "dist/${PKG}/bin/ramtier"
+          install -m644 target/release/libramtier_ffi.a "dist/${PKG}/lib/libramtier_ffi.a"
+          install -m755 target/release/libramtier_ffi.so "dist/${PKG}/lib/libramtier_ffi.so"
+          install -m644 crates/ramtier-ffi/include/ramtier_core.h "dist/${PKG}/include/ramtier_core.h"
+          install -m644 docs/ramtier.1 "dist/${PKG}/share/man/man1/ramtier.1"
+          cp -r contrib/omarchy contrib/omarchy-plugin "dist/${PKG}/contrib/"
+          install -m644 LICENSE README.md CHANGELOG.md "dist/${PKG}/"
+          tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
+          ls -lh "${PKG}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch_label }}
+          path: ramtier-*.tar.gz
+
+  publish-release:
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum ramtier-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ramtier-*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" ramtier-*.tar.gz SHA256SUMS.txt \
+              --title "ramtier ${TAG}" \
+              --notes-file ../docs/BENCHMARK_RESULTS.md
+          fi

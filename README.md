@@ -1,6 +1,6 @@
 # ramtier
 
-**Closed-loop adaptive RAM compression, rootless cgroup v2 reclaim orchestration, and reproducible memory benchmarking for Linux desktops** — built first for [Omarchy](https://github.com/omacom/omarchy) / Arch Linux, supporting **Hyprland, Sway/i3, and Niri**, with a zero-dependency Rust core (~580 KiB binary, ~2 MiB RSS) and cross-OS blueprints for **FreeBSD** and **Redox OS**.
+**Closed-loop adaptive RAM compression, rootless cgroup v2 reclaim orchestration, and reproducible memory benchmarking for Linux desktops** — built first for [Omarchy](https://github.com/omacom/omarchy) / Arch Linux, supporting **Hyprland, Sway/i3, and Niri**, with a zero-dependency `#![no_std]` Rust core (~700 KiB CLI binary, ~2 MiB RSS), C99 static/shared ABI (`ramtier-ffi`), and native cross-OS backends/prototypes for **FreeBSD** and **Redox OS**.
 
 ## Headline Empirical Results (`Linux 7.3.6-11-omarchy`, 16 GiB RAM)
 
@@ -22,8 +22,8 @@ All experiments were measured **live and rootlessly** inside isolated `systemd -
 - **`ramtier learned` & `ramtier completions <bash|zsh|fish>`** — Inspect persisted per-app profiles and generate shell completions; Arch/Omarchy [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) included.
 - **Linux Desktops (Implemented):** Zero-dependency Rust CLI/daemon (`ramtier`), multi-compositor IPC (Hyprland / Sway / i3 / Niri), rootless `cgroup v2 memory.reclaim`, persistent closed-loop learner, and Omarchy Quickshell bar widget.
 - **`ramtier report [--out FILE]`** — Generates a self-contained dark-mode HTML dashboard with live system audit, cgroup bars, and SVG benchmark charts.
-- **Portable `#![no_std]` Core (`crates/ramtier-core`) & C99 FFI (`crates/ramtier-ffi`):** Pure `no_std`, `#![forbid(unsafe_code)]` 4-tier engine (300 ns pre-filter + LZ4 + Tier-2 10-bit LUT Canonical Huffman + `EntropyGatedFolio` Large Folio codec + incompressible-first LRU eviction) cross-checked on bare-metal `x86_64-unknown-none` in CI, plus `ramtier_core.h` static/shared library for **Redox OS**, **FreeBSD**, and C daemons.
-- **Cross-OS Executable Prototypes & Native FreeBSD Dispatch:** [`crates/ramtier-redox`](crates/ramtier-redox/) (`#![no_std]` Redox OS `memcomp:` scheme with transparent compressed backing faults), [`examples/freebsd-mdcomp/`](examples/freebsd-mdcomp/) (FreeBSD `md(4)`-style C99 compressed swap pager tested in CI), and native `FreeBsdPlatform` (`sysctl`/`swapinfo`) cross-checked for `x86_64-unknown-freebsd` in CI.
+- **Portable `#![no_std]` Core (`crates/ramtier-core`) & C99 FFI (`crates/ramtier-ffi`):** Pure `no_std`, `#![forbid(unsafe_code)]` 4-tier engine (300 ns pre-filter + LZ4 + Tier-2 10-bit LUT Canonical Huffman + `EntropyGatedFolio` Large Folio codec + incompressible-first LRU eviction) cross-checked on bare-metal `x86_64-unknown-none` in CI, plus `ramtier_core.h` static/shared library exposing both 4 KiB page stores and 16/64 KiB entropy-gated folios for **Redox OS**, **FreeBSD**, and C daemons.
+- **Cross-OS Executable Prototypes & Native FreeBSD Dispatch:** [`crates/ramtier-redox`](crates/ramtier-redox/) (`#![no_std]` Redox OS `memcomp:` scheme supporting both `page/<id>` and `folio/<id>` Large Folios with transparent compressed backing faults), [`examples/freebsd-mdcomp/`](examples/freebsd-mdcomp/) (FreeBSD `md(4)`-style C99 compressed swap pager + 64 KiB entropy-gated folio test in CI), and native `FreeBsdPlatform` (`sysctl`/`swapinfo`) cross-checked for `x86_64-unknown-freebsd` in CI.
 - **FreeBSD (`src/platform/freebsd.rs`):** Working `sysctl vm.stats.vm.*` & `swapinfo -k` telemetry parsers tested in CI, ready to pair with a future compressed `md(4)` or VM pager prototype.
 - **`ramtier stream [--interval SECS]`** — Single-process NDJSON stream powering the native **Omarchy Quickshell bar plugin** (`contrib/omarchy-plugin/isaque.ramtier`).
 - **`ramtier bench-adaptive`** — Live rootless A/B proof comparing Naive Reclaim vs. Closed-Loop Adaptive Reclaim on simultaneous `browser` + `ai-local` scopes.
@@ -34,6 +34,12 @@ All experiments were measured **live and rootlessly** inside isolated `systemd -
 - **`ramtier profile`** & **`ramtier watch`** — Tailored drop-in config generator and live terminal dashboard.
 
 ## Quick Start
+
+### Option A — Prebuilt Release Tarballs (`linux-x86_64` & `linux-aarch64`)
+
+Download the latest release bundle (`ramtier-v1.0.0-linux-{x86_64,aarch64}.tar.gz`) + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/isaquegozzi/ramtier/releases) (includes `bin/ramtier`, `man1/ramtier.1`, `libramtier_ffi.{a,so}` + `ramtier_core.h`, systemd units, and the Omarchy bar widget).
+
+### Option B — Build & Install from Source (Rootless)
 
 ```bash
 # Build & install rootlessly (~/.local/bin/ramtier + user unit + Omarchy bar widget)
@@ -57,6 +63,7 @@ ramtier profile --mode auto
 
 ## Documentation
 
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history from `v0.1.0` to `v1.0.0`.
 - [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md) — All 7 empirical experiments measured on `Linux 7.3.6-11-omarchy`.
 - [`docs/ramtier.1`](docs/ramtier.1) — Unix manual page (`man ramtier`, installed by `PKGBUILD`).
 - [`docs/OMARCHY_DISCUSSION_DRAFT.md`](docs/OMARCHY_DISCUSSION_DRAFT.md) — Empirical upstream discussion ([omacom/omarchy#22120](https://github.com/omacom/omarchy/discussions/22120)).

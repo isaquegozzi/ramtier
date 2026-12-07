@@ -36,22 +36,24 @@ Maximize effective usable RAM and desktop responsiveness **without** writing fra
 +-------------------------------------------------------------------+
 ```
 
-## Module Breakdown
+## Workspace & Module Breakdown
 
-- `src/model.rs` — Platform-independent structs (`SystemMemorySnapshot`, `ZramDeviceState`, `CgroupScope`, `WindowActivity`, `AuditFinding`, `TierAction`).
-- `src/platform/mod.rs` — `MemoryPlatform` trait decoupling policy from OS details.
-- `src/platform/linux.rs` — Reads `/proc/meminfo`, `/proc/swaps`, `/proc/vmstat`, `/proc/pressure/memory`, `/sys/block/zram*/`, `/sys/module/zswap/parameters/`, `/sys/kernel/mm/lru_gen/enabled`, `/sys/kernel/mm/damon/`, and cgroup v2 `app.slice` scopes.
-- `src/platform/hyprland.rs` — Zero-dependency Unix socket client for Hyprland IPC (`j/activewindow`, `j/clients`, `j/workspaces`) mapping live window PIDs to their systemd cgroup scopes so hidden/unfocused apps can be aged safely.
-- `src/policy.rs` — Pure, unit-tested decision engine:
-  - System audit diagnostics (detects LRU inversion, single-stage compression waste, incompressible `huge_pages` footprint, `zsmalloc` fragmentation, missing proactive reclaim).
-  - Tiered action planner with hysteresis, cooldowns, and foreground protection.
-- `src/bench.rs` — Bounded, reproducible workload generator simulating browser tabs, local AI tensors/buffers, and mixed desktop workloads, capturing latency percentiles (p50/p95/p99) and kernel counter deltas.
+- **`crates/ramtier-core`** (`#![no_std]`, `#![forbid(unsafe_code)]`, zero external deps, verified on `x86_64-unknown-none` in CI):
+  - `src/entropy.rs` — 256-probe strided 4 KiB entropy pre-filter (`--no-default-features`, zero-alloc, ~301–370 ns/page).
+  - `src/huffman.rs` — Length-limited (<= 15-bit) Canonical Huffman with 2 KiB stack-allocated 10-bit LUT decoder and `FLAG_HUFF32` (>64 KiB) support.
+  - `src/page_store.rs` — 4-tier `TieredPageStore` (`SameByte`, Tier-1 LZ4, Tier-2 LZ4+Huffman, Tier-3 incompressible-first LRU budget eviction).
+  - `src/folio.rs` — Sub-page `EntropyGatedFolio` Large Folio codec (`16 KiB` / `64 KiB`+), segregating incompressible sub-pages before homogeneous compression.
+- **`crates/ramtier-ffi`** — C99 static/shared ABI (`ramtier_core.h`) exposing both `RamtierStore` and `RamtierFolio`, verified in CI under `cc -std=c99 -Wall -Wextra -Werror` and exercised by `examples/freebsd-mdcomp/`.
+- **`crates/ramtier-redox`** — `#![no_std]` Redox OS `memcomp:` scheme prototype supporting `page/<id>`, `folio/<id>`, `ctl`, `stats`, and transparent compressed `BackingPager` faults.
+- **Root CLI & Daemon (`src/`)**:
+  - `src/model.rs` — OS-agnostic memory snapshot (`SystemMemorySnapshot`, `ZramDeviceState`, `ThpState`, `VmStatCounters`, `CgroupScope`, `AuditFinding`, `TierAction`).
+  - `src/platform/{mod,linux,freebsd,compositor,hyprland,redox}.rs` — `MemoryPlatform` trait with native target-OS dispatch (`LinuxPlatform` + multi-compositor IPC for Hyprland/Sway/i3/Niri; `FreeBsdPlatform` via `sysctl`/`swapinfo` cross-checked for `x86_64-unknown-freebsd` in CI).
+  - `src/policy.rs` & `src/config.rs` — Architectural audit diagnostics (ZRAM LRU inversion, single-stage waste, huge_pages, fragmentation, mTHP orders, file working-set refaults), persistent closed-loop `AdaptiveScopeLearner` (`learned.tsv`), built-in audio/compositor exclusions, and hysteresis-guarded tier planner.
+  - `src/bench.rs` & `src/report.rs` — Reproducible cgroup v2 chambers, live rootless A/B benchmarks, Large Folio benchmarks, and offline dark-mode HTML+SVG dashboard generator.
 
-## Multi-OS & Upstream Roadmap
+## Multi-OS Status (`v1.0.0`)
 
-1. **Linux Desktops (Now):** Full `LinuxBackend` (Hyprland first; pluggable focus providers for Sway/Niri/GNOME/KDE later).
-2. **Omarchy Upstream:** Publish controlled benchmark data comparing default ZRAM vs. 2-stage ZRAM recompression vs. Zswap+swapfile in `omacom/omarchy` Discussions, plus optional Quickshell bar widget backed by `ramtier audit --json`.
-3. **Linux Kernel `mm/` (Medium-Term):** Feed real desktop traces back into upstream areas: large-folio/mTHP compression, entropy-based fast-reject before compression, and DAMON desktop presets.
-4. **Other OSes (Long-Term):**
-   - **FreeBSD:** Currently lacks a native in-RAM compressed swap layer (`zram`/`zswap` equivalent); `ramtier` telemetry/bench workloads can inform a native VM compressor or compressed `md(4)` prototype.
-   - **Redox OS (Rust):** Microkernel without RAM compression today — the Rust core and compression-tier policy concepts map directly to a native Redox memory-compression service.
+1. **Linux Desktops (Production-Ready):** Full `LinuxPlatform`, Hyprland/Sway/i3/Niri focus tracking, rootless `cgroup v2 memory.reclaim`, persistent closed-loop learner, offline HTML report, Arch `PKGBUILD`, man page, and native Omarchy Quickshell widget.
+2. **Omarchy Upstream:** Empirical benchmarks published at [omacom/omarchy#22120](https://github.com/omacom/omarchy/discussions/22120).
+3. **FreeBSD:** Native `FreeBsdPlatform` telemetry compiled for `x86_64-unknown-freebsd` in CI + executable C99 `examples/freebsd-mdcomp/` prototype (4 KiB store + 64 KiB entropy-gated Large Folio) linked against `libramtier_ffi.a`.
+4. **Redox OS:** Pure `#![no_std]` `crates/ramtier-redox` `memcomp:` scheme supporting 4 KiB pages, 16/64 KiB Large Folios, and transparent compressed backing faults.

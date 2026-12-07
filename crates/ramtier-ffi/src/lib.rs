@@ -1,10 +1,25 @@
 use core::slice;
 use ramtier_core::entropy::{PageClass, fast_classify_page};
+use ramtier_core::folio::{CompressedFolio, FolioTier, compress_folio_gated};
 use ramtier_core::page_store::{STORE_PAGE_SIZE, TieredPageStore};
 
 /// Opaque handle to a `TieredPageStore` exposed over C ABI.
 pub struct RamtierStore {
     inner: TieredPageStore,
+}
+
+/// Opaque handle to a sub-page entropy-gated Large Folio (`16 KiB` / `64 KiB` / etc.).
+pub struct RamtierFolio {
+    inner: CompressedFolio,
+}
+
+#[repr(C)]
+pub struct RamtierFolioInfo {
+    pub folio_bytes: usize,
+    pub stored_bytes: usize,
+    pub bypass_subpages: usize,
+    pub same_subpages: usize,
+    pub is_dense: bool,
 }
 
 #[repr(C)]
@@ -158,4 +173,106 @@ pub unsafe extern "C" fn ramtier_store_stats(
         };
     }
     0
+}
+
+/// Compress a Large Folio (positive multiple of 4096 bytes) using sub-page entropy gating.
+/// Pass `dense = false` for fast Tier-1 LZ4 or `dense = true` for Tier-2 LZ4 + 10-bit LUT Huffman.
+/// Returns NULL on invalid pointer or length.
+///
+/// # Safety
+/// `src` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramtier_folio_compress(
+    src: *const u8,
+    len: usize,
+    dense: bool,
+) -> *mut RamtierFolio {
+    if src.is_null() || len < STORE_PAGE_SIZE || !len.is_multiple_of(STORE_PAGE_SIZE) {
+        return core::ptr::null_mut();
+    }
+    let bytes = unsafe { slice::from_raw_parts(src, len) };
+    let tier = if dense {
+        FolioTier::Tier2Dense
+    } else {
+        FolioTier::Tier1Lz4
+    };
+    match compress_folio_gated(bytes, tier) {
+        Ok(inner) => Box::into_raw(Box::new(RamtierFolio { inner })),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+/// Upgrade a Tier-1 LZ4 folio in-place to Tier-2 LZ4+Huffman without touching bypassed sub-pages.
+/// Returns bytes saved (`0` if already dense or no gain).
+///
+/// # Safety
+/// `folio` must be valid or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramtier_folio_upgrade_dense(folio: *mut RamtierFolio) -> usize {
+    if folio.is_null() {
+        return 0;
+    }
+    let f = unsafe { &mut *folio };
+    f.inner.upgrade_to_dense()
+}
+
+/// Bit-exact decompression of a `RamtierFolio` into `out` (`out_len` must equal `folio_bytes`).
+/// Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `folio` must be valid and `out` must point to `out_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramtier_folio_decompress(
+    folio: *const RamtierFolio,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    if folio.is_null() || out.is_null() {
+        return -1;
+    }
+    let f = unsafe { &*folio };
+    let dst = unsafe { slice::from_raw_parts_mut(out, out_len) };
+    if f.inner.decompress(dst).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Copy Large Folio accounting metadata into `out`. Returns 0 on success, -1 on null pointer.
+///
+/// # Safety
+/// `folio` and `out` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramtier_folio_info(
+    folio: *const RamtierFolio,
+    out: *mut RamtierFolioInfo,
+) -> i32 {
+    if folio.is_null() || out.is_null() {
+        return -1;
+    }
+    let f = unsafe { &*folio };
+    unsafe {
+        *out = RamtierFolioInfo {
+            folio_bytes: f.inner.folio_bytes,
+            stored_bytes: f.inner.stored_bytes(),
+            bypass_subpages: f.inner.bypass_subpage_count(),
+            same_subpages: f.inner.same_subpage_count(),
+            is_dense: f.inner.payload_is_dense,
+        };
+    }
+    0
+}
+
+/// Free a `RamtierFolio` returned by `ramtier_folio_compress`.
+///
+/// # Safety
+/// `folio` must be NULL or previously returned by `ramtier_folio_compress`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ramtier_folio_free(folio: *mut RamtierFolio) {
+    if !folio.is_null() {
+        unsafe {
+            drop(Box::from_raw(folio));
+        }
+    }
 }

@@ -1,6 +1,6 @@
 # Empirical Benchmark Results (Omarchy / Linux 7.3.6)
 
-All measurements below were collected **live and rootlessly** on a real Omarchy desktop using `ramtier` (`v0.2.0`–`v0.9.0`) inside isolated `systemd --user` cgroup v2 scopes so host desktop sessions remained completely unaffected.
+All measurements below were collected **live and rootlessly** on a real Omarchy desktop using `ramtier` (`v0.2.0`–`v1.0.0`) inside isolated `systemd --user` cgroup v2 scopes so host desktop sessions remained completely unaffected.
 
 ## Test Hardware & OS Baseline
 

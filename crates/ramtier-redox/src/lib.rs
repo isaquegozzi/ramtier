@@ -13,6 +13,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use ramtier_core::folio::{CompressedFolio, FolioTier, compress_folio_gated};
 use ramtier_core::page_store::{STORE_PAGE_SIZE, StoredPage, TieredPageStore, decode_stored_page};
 
 /// Backing store trait for Tier-3 evicted pages (writes compressed entries without decompressing!).
@@ -57,13 +58,16 @@ impl BackingPager for MemoryBackingPager {
 #[derive(Debug, Clone)]
 enum HandleKind {
     Page(u64),
+    Folio(u64),
     Control,
     Stats { payload: Vec<u8>, offset: usize },
 }
 
-/// Redox-style `memcomp:` scheme handler.
+/// Redox-style `memcomp:` scheme handler supporting 4 KiB pages (`page/<id>`)
+/// and Entropy-Gated Large Folios (`folio/<id>`).
 pub struct MemCompScheme<B: BackingPager> {
     store: TieredPageStore,
+    folios: BTreeMap<u64, CompressedFolio>,
     backing: B,
     handles: BTreeMap<usize, HandleKind>,
     next_fd: usize,
@@ -74,6 +78,7 @@ impl<B: BackingPager> MemCompScheme<B> {
     pub fn new(backing: B, max_ram_budget_bytes: Option<usize>) -> Self {
         Self {
             store: TieredPageStore::new(true),
+            folios: BTreeMap::new(),
             backing,
             handles: BTreeMap::new(),
             next_fd: 1,
@@ -89,6 +94,10 @@ impl<B: BackingPager> MemCompScheme<B> {
         &self.store
     }
 
+    pub fn folio_stored_bytes(&self) -> usize {
+        self.folios.values().map(|f| f.stored_bytes()).sum()
+    }
+
     pub fn open(&mut self, path: &str) -> Result<usize, String> {
         let trimmed = path.trim_start_matches('/');
         let kind = if trimmed == "ctl" {
@@ -96,7 +105,7 @@ impl<B: BackingPager> MemCompScheme<B> {
         } else if trimmed == "stats" {
             let s = &self.store.stats;
             let text = format!(
-                "pages={}\nraw_bytes={}\nstored_bytes={}\nratio={:.2}\ndense_pages={}\nbypass_prefilter={}\nevicted={}\nbacking_pages={}\n",
+                "pages={}\nraw_bytes={}\nstored_bytes={}\nratio={:.2}\ndense_pages={}\nbypass_prefilter={}\nevicted={}\nbacking_pages={}\nfolios={}\nfolio_stored_bytes={}\n",
                 s.pages_total,
                 s.raw_bytes,
                 s.stored_bytes,
@@ -104,7 +113,9 @@ impl<B: BackingPager> MemCompScheme<B> {
                 s.dense_recompressed_pages,
                 s.bypass_prefilter_pages,
                 s.evicted_pages,
-                self.backing.len()
+                self.backing.len(),
+                self.folios.len(),
+                self.folio_stored_bytes()
             );
             HandleKind::Stats {
                 payload: text.into_bytes(),
@@ -115,6 +126,11 @@ impl<B: BackingPager> MemCompScheme<B> {
                 .parse::<u64>()
                 .map_err(|_| format!("invalid page id '{id_str}'"))?;
             HandleKind::Page(id)
+        } else if let Some(id_str) = trimmed.strip_prefix("folio/") {
+            let id = id_str
+                .parse::<u64>()
+                .map_err(|_| format!("invalid folio id '{id_str}'"))?;
+            HandleKind::Folio(id)
         } else {
             return Err(format!("unknown memcomp: path '{path}'"));
         };
@@ -144,6 +160,11 @@ impl<B: BackingPager> MemCompScheme<B> {
                 if let Some(budget) = self.max_ram_budget_bytes {
                     self.spill_to_budget(budget)?;
                 }
+                Ok(buf.len())
+            }
+            HandleKind::Folio(folio_id) => {
+                let compressed = compress_folio_gated(buf, FolioTier::Tier1Lz4)?;
+                self.folios.insert(folio_id, compressed);
                 Ok(buf.len())
             }
             HandleKind::Control => {
@@ -186,6 +207,21 @@ impl<B: BackingPager> MemCompScheme<B> {
                 }
                 Err(format!("page {page_id} not found in RAM or backing store"))
             }
+            HandleKind::Folio(folio_id) => {
+                let folio = self
+                    .folios
+                    .get(&folio_id)
+                    .ok_or_else(|| format!("folio {folio_id} not found"))?;
+                if out.len() < folio.folio_bytes {
+                    return Err(format!(
+                        "read buffer {} smaller than folio {}",
+                        out.len(),
+                        folio.folio_bytes
+                    ));
+                }
+                folio.decompress(&mut out[..folio.folio_bytes])?;
+                Ok(folio.folio_bytes)
+            }
             HandleKind::Stats {
                 mut payload,
                 mut offset,
@@ -226,6 +262,9 @@ impl<B: BackingPager> MemCompScheme<B> {
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(0);
                 let _ = self.store.recompress_cold_pages(age);
+                for folio in self.folios.values_mut() {
+                    let _ = folio.upgrade_to_dense();
+                }
                 Ok(())
             }
             Some("evict") => {
@@ -303,6 +342,53 @@ mod tests {
 
         scheme.close(fd1).unwrap();
         scheme.close(fd2).unwrap();
+        scheme.close(fd_ctl).unwrap();
+        scheme.close(fd_stats).unwrap();
+    }
+
+    #[test]
+    fn scheme_handles_entropy_gated_64k_large_folios() {
+        let mut scheme = MemCompScheme::new(MemoryBackingPager::default(), None);
+        let mut folio = alloc::vec![0u8; 65536];
+        let pat = b"{\"os\":\"redox\",\"scheme\":\"memcomp:folio\",\"subpage\":\"structured\"}";
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for s in 0..16 {
+            let dst = &mut folio[s * STORE_PAGE_SIZE..(s + 1) * STORE_PAGE_SIZE];
+            if s % 4 == 3 {
+                for chunk in dst.as_chunks_mut::<8>().0 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    chunk.copy_from_slice(&x.to_le_bytes());
+                }
+            } else if s % 4 != 2 {
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = pat[(i + s) % pat.len()];
+                }
+            }
+        }
+
+        let fd = scheme.open("folio/7").unwrap();
+        let fd_ctl = scheme.open("ctl").unwrap();
+        assert_eq!(scheme.write(fd, &folio).unwrap(), 65536);
+        let before = scheme.folio_stored_bytes();
+        assert!(before < 32768);
+
+        scheme.write(fd_ctl, b"recompress 0").unwrap();
+        assert!(scheme.folio_stored_bytes() <= before);
+
+        let mut out = alloc::vec![0u8; 65536];
+        assert_eq!(scheme.read(fd, &mut out).unwrap(), 65536);
+        assert_eq!(out, folio);
+
+        let fd_stats = scheme.open("stats").unwrap();
+        let mut sbuf = [0u8; 512];
+        let n = scheme.read(fd_stats, &mut sbuf).unwrap();
+        let stext = core::str::from_utf8(&sbuf[..n]).unwrap();
+        assert!(stext.contains("folios=1"));
+        assert!(stext.contains("folio_stored_bytes="));
+
+        scheme.close(fd).unwrap();
         scheme.close(fd_ctl).unwrap();
         scheme.close(fd_stats).unwrap();
     }

@@ -10,10 +10,17 @@ fn cli_help_shows_version_and_commands() {
     let out = ramtier_bin().arg("--help").output().expect("run --help");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("ramtier v0.9.0"));
+    assert!(stdout.contains("ramtier v1.0.0"));
     assert!(stdout.contains("bench-folios"));
     assert!(stdout.contains("bench-store"));
     assert!(stdout.contains("report"));
+
+    let ver = ramtier_bin()
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert!(ver.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "ramtier 1.0.0");
 }
 
 #[test]
@@ -98,7 +105,7 @@ fn cli_report_writes_self_contained_html() {
     let html = fs::read_to_string(&tmp).expect("read generated report");
     let _ = fs::remove_file(&tmp);
     assert!(html.starts_with("<!DOCTYPE html>"));
-    assert!(html.contains("ramtier v0.9.0"));
+    assert!(html.contains("ramtier v1.0.0"));
     assert!(html.contains("Large Folios: Monolithic vs. Entropy-Gated"));
     assert!(html.contains("THP:"));
     assert!(html.contains("refaults"));

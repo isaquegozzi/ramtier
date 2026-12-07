@@ -116,7 +116,7 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
 <div class="wrap">
   <header>
     <div>
-      <h1>ramtier v0.9.0 — Tiered Memory Audit &amp; Benchmarks</h1>
+      <h1>ramtier v{} — Tiered Memory Audit &amp; Benchmarks</h1>
       <div class="meta">{} {} · {} CPUs · Compositor: {} · MGLRU: {} · DAMON: {} · THP: {}</div>
     </div>
     <div class="meta">github.com/isaquegozzi/ramtier</div>
@@ -225,6 +225,7 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
 </body>
 </html>
 "##,
+        env!("CARGO_PKG_VERSION"),
         html_escape(&snap.os_name),
         html_escape(&snap.kernel_release),
         snap.cpu_count,
