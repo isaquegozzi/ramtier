@@ -1,0 +1,18 @@
+pkgbase = ramtier
+	pkgdesc = Proactive tiered RAM compression, closed-loop cgroup v2 reclaim, and desktop memory benchmark toolkit
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/isaquegozzi/ramtier
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	optdepends = hyprland: real-time event-driven window focus tracking (.socket2.sock)
+	optdepends = sway: i3-ipc workspace & focus tracking
+	optdepends = niri: JSON IPC focus tracking
+	optdepends = zstd: independent 4 KiB algorithm shootout & pre-filter benchmark
+	optdepends = lz4: algorithm shootout benchmark
+	source = ramtier-1.0.0.tar.gz::https://github.com/isaquegozzi/ramtier/archive/refs/tags/v1.0.0.tar.gz
+	sha256sums = 3b1250707b49bd5b4272972e76c904a27afe36242958aa228dbbb16e0c09ed0f
+
+pkgname = ramtier

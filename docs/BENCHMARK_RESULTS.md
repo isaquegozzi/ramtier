@@ -2,6 +2,18 @@
 
 All measurements below were collected **live and rootlessly** on a real Omarchy desktop using `ramtier` (`v0.2.0`–`v1.0.0`) inside isolated `systemd --user` cgroup v2 scopes so host desktop sessions remained completely unaffected.
 
+## Executive Summary (Experiments 1–7)
+
+| # | Experiment | Core Takeaway |
+| :-: | :--- | :--- |
+| **1** | [Rootless Proactive `memory.reclaim`](#experiment-1-rootless-proactive-cgroup-v2-memoryreclaim) | Reclaiming `220 MiB` from a background browser frees **+94.7 MiB net DRAM** (`318.5 ms` wake-up); incompressible AI yields **0%** in backing-less ZRAM. |
+| **2** | [Isolated Swap Pressure Chamber](#experiment-2-isolated-cgroup-v2-swap-pressure-chamber) | Real `lzo-rle` ZRAM thrash increases 1 MiB touch p95 from `9 µs` → `3.6–4.8 ms`, proving focused apps must stay in Tier 0 DRAM. |
+| **3** | [Strict Independent 4 KiB Shootout](#experiment-3-strict-independent-4-kib-page-algorithm-shootout) | **`zstd(level=1)` is Pareto-optimal**: **2.97:1** browser (-40.1% RAM), **2.36:1** mixed (-25.4% RAM), same ratio as `zstd -3/-6` at **2.1–6.3× speed**. |
+| **4** | [Closed-Loop Adaptive vs. Naive Reclaim](#experiment-4-closed-loop-adaptive-reclaim-vs-naive-reclaim-ramtier-bench-adaptive) | Zero-blacklist 32 MiB probing delivers **+37.0% more net DRAM freed**, **-75.0% fewer `huge_pages`**, and **-71.3% faster AI wake-up**. |
+| **5** | [Fast 4 KiB Entropy Pre-Filter](#experiment-5-fast-4-kib-page-entropy-pre-filter-ramtier-bench-prefilter) | **100.0% accuracy** across 49,152 pages at **301–370 ns/page (10.3–12.7 GiB/s)** — saves **+21.6%** CPU (`mixed`) and **+95.2%** (`ai-local`). |
+| **6** | [Portable `#![no_std]` `TieredPageStore`](#experiment-6-portable-no_std-3-stage-tieredpagestore-ramtier-bench-store) | 10-bit stack LUT Huffman boosts Tier-2 load **3.09×** (`223 MiB/s` browser, `329 MiB/s` mixed) while saving **-26.4% extra RAM**. |
+| **7** | [Large Folios: Monolithic vs. Entropy-Gated](#experiment-7-large-folio-compression--monolithic-vs-sub-page-entropy-gated-ramtier-bench-folios) | `64 KiB` reaches **3.03:1** on `browser` (+18.8%); sub-page entropy gating **fixes `-4.7%/-1.3%` mixed regression** (`2.18:1`) and speeds `ai-local` **46.8×**. |
+
 ## Test Hardware & OS Baseline
 
 - **Host:** AMD Ryzen 5 5600G (12 threads), 16 GiB RAM (`15.47 GiB` MemTotal)

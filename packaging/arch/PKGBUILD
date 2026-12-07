@@ -15,7 +15,7 @@ optdepends=(
   'lz4: algorithm shootout benchmark'
 )
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/isaquegozzi/${pkgname}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('3b1250707b49bd5b4272972e76c904a27afe36242958aa228dbbb16e0c09ed0f')
 
 prepare() {
   cd "${pkgname}-${pkgver}"
