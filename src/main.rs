@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 
 use bench::{
     BenchConfig, BenchProfile, maybe_run_in_cgroup_chamber, run_adaptive_benchmark,
-    run_algo_shootout, run_benchmark, run_hold_mem_worker, run_page_store_benchmark,
-    run_prefilter_benchmark, run_reclaim_benchmark,
+    run_algo_shootout, run_benchmark, run_folio_benchmark, run_hold_mem_worker,
+    run_page_store_benchmark, run_prefilter_benchmark, run_reclaim_benchmark,
 };
 use cli::{
     format_audit_json, print_adaptive_bench, print_algo_shootout, print_audit_human,
     print_audit_json, print_bench_human, print_bench_json, print_bench_markdown, print_completions,
-    print_learned_profiles, print_outcomes, print_page_store_bench, print_prefilter_bench,
-    print_reclaim_bench_human, print_reclaim_bench_markdown,
+    print_folio_bench, print_learned_profiles, print_outcomes, print_page_store_bench,
+    print_prefilter_bench, print_reclaim_bench_human, print_reclaim_bench_markdown,
 };
 use config::{
     default_learned_state_path, load_policy_config, load_policy_config_from, sample_config_text,
@@ -166,7 +166,7 @@ fn run() -> Result<(), String> {
                 ..Default::default()
             };
             eprintln!(
-                "ramtier v0.7.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
+                "ramtier v0.8.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
                 if dry_run { "dry-run" } else { "apply" },
                 cfg.user_only,
                 interval_secs,
@@ -487,6 +487,34 @@ fn run() -> Result<(), String> {
             print_page_store_bench(&rows, as_markdown, no_header);
             Ok(())
         }
+        "bench-folios" => {
+            let mut profile = BenchProfile::Mixed;
+            let mut size_mb = 32usize;
+            let mut as_markdown = false;
+            let mut no_header = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--profile requires profile")?;
+                        profile = BenchProfile::from_str(val)?;
+                    }
+                    "--size-mb" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("--size-mb requires MiB")?;
+                        size_mb = val.parse().map_err(|_| "invalid --size-mb")?;
+                    }
+                    "--markdown" => as_markdown = true,
+                    "--no-header" => no_header = true,
+                    other => return Err(format!("unknown bench-folios flag: {other}")),
+                }
+                i += 1;
+            }
+            let rows = run_folio_benchmark(profile, size_mb)?;
+            print_folio_bench(&rows, as_markdown, no_header);
+            Ok(())
+        }
         "_hold-mem" => {
             let mut profile = BenchProfile::Browser;
             let mut size_mb = 256usize;
@@ -588,11 +616,11 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.7.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v0.8.0 — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]
-      Inspect RAM, ZRAM, Zswap, MGLRU, DAMON, PSI, compositor focus (Hyprland/Sway/i3/Niri), and cgroup v2 scopes.
+      Inspect RAM, ZRAM, Zswap, MGLRU, mTHP, DAMON, PSI, refaults, compositor focus (Hyprland/Sway/i3/Niri), and cgroup v2 scopes.
 
   ramtier report [--out FILE]
       Generate a self-contained dark-mode HTML dashboard with live audit + SVG benchmark charts.
@@ -626,6 +654,9 @@ USAGE:
 
   ramtier bench-store [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
       Benchmark the portable pure-Rust TieredPageStore (Redox OS / FreeBSD prototype) with bit-exact verification.
+
+  ramtier bench-folios [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
+      Compare 4 KiB vs. 16 KiB vs. 64 KiB Large Folio single-unit compression (LZ4 & 10-bit LUT LZ4+Huffman).
 
   ramtier bench-algos [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
       Compare installed compressors (lzop, lz4, zstd -1/-3/-6) with strict independent 4 KiB page ratios.

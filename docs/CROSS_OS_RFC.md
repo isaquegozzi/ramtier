@@ -17,17 +17,15 @@ Linux already has mature in-kernel compression primitives (`zram`, `zswap`, `zsm
 
 **Current Gap:** FreeBSD has no native `zram`/`zswap` equivalent in base. Past GSoC projects explored compressed `md(4)` / VM compression, but nothing landed in mainline.
 
-**Proposed Design Path:**
-1. **Phase A (Telemetry in `ramtier`):** Implement `src/platform/freebsd.rs` reading `sysctl vm.stats.vm.*`, `swapinfo`, ZFS ARC (`kstat.zfs.misc.arcstats.*`), and jail/rctl memory usage.
-2. **Phase B (Compressed Swap Prototype):** Build a FreeBSD kernel module exposing either:
-   - A compressed memory block device (`md(4)` compression class using in-kernel `lz4`/`zstd` already present for OpenZFS!), OR
-   - A `vm_pager` compressed anonymous page store sitting ahead of `swap_pager` (analogous to Linux `zswap` / macOS XNU compressor) with automatic writeback of incompressible/cold pages.
+**Implemented & Next Steps:**
+1. **Phase A (Implemented — `src/platform/freebsd.rs`):** Working `sysctl vm.stats.vm.*` & `swapinfo -k` telemetry parsers tested in CI, plus `#[cfg(target_os = "freebsd")]` backend.
+2. **Phase B (Prototype Implemented — `crates/ramtier-ffi` & `examples/freebsd-mdcomp/`):** Executable C99 `md(4)`-style compressed swap pager linking `ramtier-ffi` (`ramtier_core.h`), demonstrating Tier-1 LZ4, Tier-2 10-bit LUT Canonical Huffman recompression, and Tier-3 incompressible-first eviction (verified in CI under `cc -std=c99 -Wall -Wextra -Werror`). Next step: port the pager loop into a FreeBSD kernel module (`md(4)` compression class or `vm_pager` using in-kernel OpenZFS `lz4`/`zstd`).
 
 ## 3. Redox OS (Clean-Slate Rust Microkernel Opportunity)
 
 **Current Gap:** Redox OS is a microkernel OS written in Rust that does not yet implement RAM compression.
 
-**Proposed Design Path:**
-1. Leverage Redox's microkernel **scheme** architecture to prototype a userspace/privileged **`memcomp:` compressed-page store** written in Rust.
-2. Reuse `ramtier`'s four-tier heat classification + fast-entropy pre-filter (`lz4_flex` for Tier 1 warm pages, background `zstd` recompression for Tier 2 cold pages, backing disk spill for Tier 3 incompressible pages).
-3. Keep `ramtier-core` `no_std`-friendly in future releases so policy heuristics can be shared directly with Redox system daemons.
+**Implemented & Next Steps:**
+1. **Portable `#![no_std]` Engine (`crates/ramtier-core`):** Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` crate shipping the 300 ns entropy pre-filter (`--no-default-features` zero-alloc), Tier-1 LZ4, Tier-2 10-bit LUT Canonical Huffman (`FLAG_HUFF32` large-folio ready), and Tier-3 LRU eviction (`TieredPageStore`).
+2. **Executable `memcomp:` Scheme Prototype (`crates/ramtier-redox`):** `#![no_std]` + `alloc` Redox OS scheme exposing `page/<id>`, `ctl` (`recompress`, `evict`), `stats`, and a transparent `BackingPager` fault-in path, unit-tested in CI.
+3. **Next Step:** Wire `crates/ramtier-redox` directly to `redox_syscall::SchemeMut` inside a Redox OS QEMU image and benchmark against Redox's `kernel` memory manager.

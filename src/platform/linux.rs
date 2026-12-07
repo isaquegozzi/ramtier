@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::model::{
     ActionOutcome, CgroupScope, HyprlandState, PsiMemory, SwapEntry, SystemMemorySnapshot,
-    TierAction, VmStatCounters, VmTunables, ZramDeviceState, ZswapState,
+    ThpState, TierAction, VmStatCounters, VmTunables, ZramDeviceState, ZswapState,
 };
 use crate::platform::MemoryPlatform;
 use crate::platform::compositor::query_compositor;
@@ -59,6 +59,7 @@ impl MemoryPlatform for LinuxPlatform {
         snap.vmstat = parse_vmstat();
         snap.vm_tunables = read_vm_tunables();
         snap.mglru_mask = read_mglru_mask();
+        snap.thp = read_thp_state();
         let (damon_avail, damon_reclaim) = read_damon_state();
         snap.damon_available = damon_avail;
         snap.damon_reclaim_enabled = damon_reclaim;
@@ -439,10 +440,7 @@ fn parse_psi_memory() -> PsiMemory {
         .unwrap_or_default()
 }
 
-pub fn parse_vmstat() -> VmStatCounters {
-    let Ok(content) = fs::read_to_string("/proc/vmstat") else {
-        return VmStatCounters::default();
-    };
+pub fn parse_vmstat_str(content: &str) -> VmStatCounters {
     let mut st = VmStatCounters::default();
     for line in content.lines() {
         let mut parts = line.split_whitespace();
@@ -462,10 +460,20 @@ pub fn parse_vmstat() -> VmStatCounters {
             "zswpin" => st.zswpin = n,
             "zswpout" => st.zswpout = n,
             "zswpwb" => st.zswpwb = n,
+            "workingset_refault_anon" => st.workingset_refault_anon = n,
+            "workingset_refault_file" => st.workingset_refault_file = n,
+            "thp_swpout" => st.thp_swpout = n,
+            "thp_swpout_fallback" => st.thp_swpout_fallback = n,
             _ => {}
         }
     }
     st
+}
+
+pub fn parse_vmstat() -> VmStatCounters {
+    fs::read_to_string("/proc/vmstat")
+        .map(|s| parse_vmstat_str(&s))
+        .unwrap_or_default()
 }
 
 fn read_vm_tunables() -> VmTunables {
@@ -485,6 +493,69 @@ fn read_mglru_mask() -> Option<u32> {
     let raw = read_trimmed("/sys/kernel/mm/lru_gen/enabled")?;
     let hex = raw.strip_prefix("0x").unwrap_or(&raw);
     u32::from_str_radix(hex, 16).ok()
+}
+
+pub fn parse_bracketed_option(raw: &str) -> String {
+    for tok in raw.split_whitespace() {
+        if let Some(inner) = tok.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            return inner.to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+fn read_thp_state() -> ThpState {
+    let base = Path::new("/sys/kernel/mm/transparent_hugepage");
+    if !base.exists() {
+        return ThpState::default();
+    }
+    let enabled = read_trimmed(base.join("enabled"))
+        .map(|s| parse_bracketed_option(&s))
+        .unwrap_or_default();
+    let defrag = read_trimmed(base.join("defrag"))
+        .map(|s| parse_bracketed_option(&s))
+        .unwrap_or_default();
+
+    let mut orders: Vec<(u64, String)> = Vec::new();
+    let mut mthp_sizes_present = 0usize;
+    if let Ok(entries) = fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(kb_str) = name
+                .strip_prefix("hugepages-")
+                .and_then(|s| s.strip_suffix("kB"))
+            else {
+                continue;
+            };
+            let Ok(kb) = kb_str.parse::<u64>() else {
+                continue;
+            };
+            // Intermediate mTHP orders (< 2048kB classic PMD hugepage).
+            if kb >= 2048 {
+                continue;
+            }
+            let Some(mode_raw) = read_trimmed(entry.path().join("enabled")) else {
+                continue;
+            };
+            if mode_raw.is_empty() {
+                continue;
+            }
+            mthp_sizes_present += 1;
+            let mode = parse_bracketed_option(&mode_raw);
+            if !mode.is_empty() && mode != "never" {
+                orders.push((kb, format!("{kb}kB={mode}")));
+            }
+        }
+    }
+    orders.sort_by_key(|(kb, _)| *kb);
+    let active_mthp_sizes = orders.into_iter().map(|(_, s)| s).collect();
+
+    ThpState {
+        enabled,
+        defrag,
+        active_mthp_sizes,
+        mthp_sizes_present,
+    }
 }
 
 fn read_damon_state() -> (bool, bool) {
@@ -666,5 +737,26 @@ mod tests {
         assert_eq!(psi.some_total_us, 123456);
         assert!((psi.full_avg10 - 1.25).abs() < 1e-6);
         assert_eq!(psi.full_total_us, 7890);
+    }
+
+    #[test]
+    fn parses_thp_brackets_and_vmstat_refaults() {
+        assert_eq!(
+            parse_bracketed_option("always defer defer+madvise [madvise] never"),
+            "madvise"
+        );
+        assert_eq!(
+            parse_bracketed_option("always inherit madvise [never]"),
+            "never"
+        );
+        let vm = parse_vmstat_str(
+            "pswpin 10\npswpout 20\nworkingset_refault_anon 420\nworkingset_refault_file 150000\nthp_swpout 12\nthp_swpout_fallback 3\n",
+        );
+        assert_eq!(vm.pswpin, 10);
+        assert_eq!(vm.pswpout, 20);
+        assert_eq!(vm.workingset_refault_anon, 420);
+        assert_eq!(vm.workingset_refault_file, 150000);
+        assert_eq!(vm.thp_swpout, 12);
+        assert_eq!(vm.thp_swpout_fallback, 3);
     }
 }

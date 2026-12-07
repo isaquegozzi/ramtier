@@ -264,7 +264,15 @@ pub fn lz_compress_block(input: &[u8]) -> Vec<u8> {
         emit_literals(&mut out, input, 0);
         return out;
     }
+    if len <= 65536 {
+        lz_compress_u16(input)
+    } else {
+        lz_compress_u32(input)
+    }
+}
 
+fn lz_compress_u16(input: &[u8]) -> Vec<u8> {
+    let len = input.len();
     let mut table = [u16::MAX; 4096];
     let mut out = Vec::with_capacity(len / 2 + 16);
     let mut anchor = 0usize;
@@ -306,6 +314,59 @@ pub fn lz_compress_block(input: &[u8]) -> Vec<u8> {
             if pos < mflimit {
                 let prev_h = hash4(input, pos - 2);
                 table[prev_h] = (pos - 2) as u16;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+
+    emit_literals(&mut out, &input[anchor..], 0);
+    out
+}
+
+fn lz_compress_u32(input: &[u8]) -> Vec<u8> {
+    let len = input.len();
+    let mut table = [u32::MAX; 4096];
+    let mut out = Vec::with_capacity(len / 2 + 16);
+    let mut anchor = 0usize;
+    let mut pos = 0usize;
+    let mflimit = len - 12;
+    let matchlimit = len - 5;
+
+    while pos < mflimit {
+        let h = hash4(input, pos);
+        let candidate = table[h] as usize;
+        table[h] = pos as u32;
+
+        if candidate != u32::MAX as usize
+            && pos > candidate
+            && pos - candidate <= 65535
+            && input[candidate..candidate + 4] == input[pos..pos + 4]
+        {
+            let mut mlen = 4usize;
+            while pos + mlen < matchlimit && input[candidate + mlen] == input[pos + mlen] {
+                mlen += 1;
+            }
+            let lit_len = pos - anchor;
+            let offset = (pos - candidate) as u16;
+            let mlen_minus4 = mlen - 4;
+
+            let token = ((lit_len.min(15) as u8) << 4) | (mlen_minus4.min(15) as u8);
+            out.push(token);
+            if lit_len >= 15 {
+                write_extra_len(&mut out, lit_len - 15);
+            }
+            out.extend_from_slice(&input[anchor..pos]);
+            out.extend_from_slice(&offset.to_le_bytes());
+            if mlen_minus4 >= 15 {
+                write_extra_len(&mut out, mlen_minus4 - 15);
+            }
+
+            pos += mlen;
+            anchor = pos;
+            if pos < mflimit {
+                let prev_h = hash4(input, pos - 2);
+                table[prev_h] = (pos - 2) as u32;
             }
         } else {
             pos += 1;
@@ -489,5 +550,38 @@ mod tests {
         assert_eq!(evicted[0].0, 3);
         assert!(store.load_page(2, &mut out).is_ok());
         assert_eq!(out, browser);
+    }
+
+    #[test]
+    fn large_folio_64k_and_128k_lz_plus_huffman_roundtrip() {
+        for folio_size in [16384usize, 65536usize, 131072usize] {
+            let mut src = alloc::vec![0u8; folio_size];
+            let pattern = b"{\"node\":\"section\",\"style\":\"padding:8px;\",\"tab\":";
+            let mut pos = 0;
+            let mut idx = 0u32;
+            while pos < folio_size {
+                let take = pattern.len().min(folio_size - pos);
+                src[pos..pos + take].copy_from_slice(&pattern[..take]);
+                pos += take;
+                if pos + 4 <= folio_size {
+                    src[pos..pos + 4].copy_from_slice(&idx.to_le_bytes());
+                    pos += 4;
+                    idx = idx.wrapping_add(1);
+                }
+            }
+
+            let lz = lz_compress_block(&src);
+            assert!(
+                lz.len() < src.len() / 2,
+                "folio {folio_size} should compress well in LZ4"
+            );
+            let dense = huffman_compress(&lz);
+            let un_huff = huffman_decompress(&dense).expect("huffman decode");
+            assert_eq!(un_huff, lz);
+
+            let mut out = alloc::vec![0u8; folio_size];
+            lz_decompress_block(&un_huff, &mut out).expect("lz4 decode");
+            assert_eq!(out, src);
+        }
     }
 }

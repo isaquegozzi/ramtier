@@ -1,6 +1,6 @@
 # Maintainer: Isaque Gozzi <isaque.gozzi@gmail.com>
 pkgname=ramtier
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='Proactive tiered RAM compression, closed-loop cgroup v2 reclaim, and desktop memory benchmark toolkit'
 arch=('x86_64' 'aarch64')
@@ -40,6 +40,7 @@ check() {
 package() {
   cd "${pkgname}-${pkgver}"
   install -Dm755 "target/release/${pkgname}" "${pkgdir}/usr/bin/${pkgname}"
+  install -Dm644 docs/ramtier.1 "${pkgdir}/usr/share/man/man1/ramtier.1"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 docs/BENCHMARK_RESULTS.md "${pkgdir}/usr/share/doc/${pkgname}/BENCHMARK_RESULTS.md"

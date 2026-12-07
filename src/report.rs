@@ -116,8 +116,8 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
 <div class="wrap">
   <header>
     <div>
-      <h1>ramtier v0.7.0 — Tiered Memory Audit &amp; Benchmarks</h1>
-      <div class="meta">{} {} · {} CPUs · Compositor: {} · MGLRU: {} · DAMON: {}</div>
+      <h1>ramtier v0.8.0 — Tiered Memory Audit &amp; Benchmarks</h1>
+      <div class="meta">{} {} · {} CPUs · Compositor: {} · MGLRU: {} · DAMON: {} · THP: {}</div>
     </div>
     <div class="meta">github.com/isaquegozzi/ramtier</div>
   </header>
@@ -141,7 +141,7 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
     <div class="card">
       <div class="k">PSI Memory Stall (avg10)</div>
       <div class="v">some {:.2}%</div>
-      <div class="sub">full {:.2}% · swappiness={}</div>
+      <div class="sub">full {:.2}% · swappiness={} · refaults {}/{}</div>
     </div>
   </section>
 
@@ -213,6 +213,11 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
             .map(|m| format!("0x{m:04x}"))
             .unwrap_or_else(|| "off".to_string()),
         if snap.damon_available { "avail" } else { "no" },
+        html_escape(if snap.thp.enabled.is_empty() {
+            "n/a"
+        } else {
+            &snap.thp.enabled
+        }),
         snap.mem_used_pct(),
         fmt_bytes(snap.mem_used()),
         fmt_bytes(snap.mem_total),
@@ -226,6 +231,8 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
             .swappiness
             .map(|v| v.to_string())
             .unwrap_or_else(|| "-".to_string()),
+        snap.vmstat.workingset_refault_file,
+        snap.vmstat.workingset_refault_anon,
         findings.len()
     )
 }

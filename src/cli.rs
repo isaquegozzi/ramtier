@@ -1,6 +1,6 @@
 use crate::bench::{
-    AdaptiveStrategyMetrics, AlgoBenchRow, BenchResult, PageStoreBenchResult, PrefilterBenchResult,
-    ReclaimBenchResult,
+    AdaptiveStrategyMetrics, AlgoBenchRow, BenchResult, FolioBenchResult, PageStoreBenchResult,
+    PrefilterBenchResult, ReclaimBenchResult,
 };
 use crate::json::json_escape;
 use crate::model::{ActionOutcome, AuditFinding, SystemMemorySnapshot, TierAction};
@@ -94,6 +94,37 @@ pub fn print_audit_human(snap: &SystemMemorySnapshot, findings: &[AuditFinding])
         opt_u32(snap.vm_tunables.watermark_scale_factor),
         opt_u32(snap.vm_tunables.watermark_boost_factor),
         opt_u32(snap.vm_tunables.vfs_cache_pressure)
+    );
+    if !snap.thp.enabled.is_empty() || snap.thp.mthp_sizes_present > 0 {
+        let mthp_desc = if snap.thp.active_mthp_sizes.is_empty() {
+            format!(
+                "none ({} intermediate orders available)",
+                snap.thp.mthp_sizes_present
+            )
+        } else {
+            snap.thp.active_mthp_sizes.join(", ")
+        };
+        println!(
+            "THP / mTHP  : enabled={} | defrag={} | active_mthp={}",
+            if snap.thp.enabled.is_empty() {
+                "-"
+            } else {
+                &snap.thp.enabled
+            },
+            if snap.thp.defrag.is_empty() {
+                "-"
+            } else {
+                &snap.thp.defrag
+            },
+            mthp_desc
+        );
+    }
+    println!(
+        "Refaults    : workingset_anon={} | workingset_file={} | thp_swpout={} (fallback={})",
+        snap.vmstat.workingset_refault_anon,
+        snap.vmstat.workingset_refault_file,
+        snap.vmstat.thp_swpout,
+        snap.vmstat.thp_swpout_fallback
     );
 
     if !snap.swaps.is_empty() {
@@ -282,7 +313,7 @@ pub fn format_audit_json(
         .unwrap_or_else(|| "null".to_string());
 
     format!(
-        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_used\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"cached_bytes\":{},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"compositor\":{},\"hyprland_connected\":{},\"active_window\":{},\"rootless_reclaim_scopes\":{},\"learned_high_yield\":{},\"learned_incompressible\":{},\"learned_total\":{},\"zram\":[{}],\"top_scopes\":[{}],\"findings\":[{}]}}",
+        "{{\"os\":{},\"kernel\":{},\"mem_total\":{},\"mem_used\":{},\"mem_available\":{},\"mem_used_pct\":{:.2},\"cached_bytes\":{},\"swap_total\":{},\"swap_used\":{},\"zram_net_saved_bytes\":{},\"psi_some_avg10\":{:.2},\"psi_full_avg10\":{:.2},\"zswap_enabled\":{},\"mglru_enabled\":{},\"damon_available\":{},\"thp_enabled\":{},\"thp_defrag\":{},\"active_mthp_count\":{},\"workingset_refault_anon\":{},\"workingset_refault_file\":{},\"thp_swpout\":{},\"thp_swpout_fallback\":{},\"compositor\":{},\"hyprland_connected\":{},\"active_window\":{},\"rootless_reclaim_scopes\":{},\"learned_high_yield\":{},\"learned_incompressible\":{},\"learned_total\":{},\"zram\":[{}],\"top_scopes\":[{}],\"findings\":[{}]}}",
         json_escape(&snap.os_name),
         json_escape(&snap.kernel_release),
         snap.mem_total,
@@ -298,6 +329,13 @@ pub fn format_audit_json(
         snap.zswap.enabled,
         snap.mglru_mask.unwrap_or(0) != 0,
         snap.damon_available,
+        json_escape(&snap.thp.enabled),
+        json_escape(&snap.thp.defrag),
+        snap.thp.active_mthp_sizes.len(),
+        snap.vmstat.workingset_refault_anon,
+        snap.vmstat.workingset_refault_file,
+        snap.vmstat.thp_swpout,
+        snap.vmstat.thp_swpout_fallback,
         snap.compositor_name
             .as_deref()
             .map(json_escape)
@@ -739,6 +777,50 @@ pub fn print_page_store_bench(rows: &[PageStoreBenchResult], as_markdown: bool, 
     }
 }
 
+pub fn print_folio_bench(rows: &[FolioBenchResult], as_markdown: bool, no_header: bool) {
+    if as_markdown {
+        if !no_header {
+            println!(
+                "| Profile | Folio Size | Count | Tier-1 LZ4 Ratio | LZ4 Comp/Decomp (MiB/s) | Tier-2 Dense Ratio | Dense Comp/Decomp (MiB/s) | RAM Saved vs 4K | Bit-Exact |"
+            );
+            println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+        }
+        for r in rows {
+            println!(
+                "| `{}` | **{} KiB** | {} | {:.2}:1 | {:.0} / {:.0} | **{:.2}:1** | {:.0} / {:.0} | {:+.1}% | {} |",
+                r.profile.as_str(),
+                r.folio_kib,
+                r.folio_count,
+                r.lz4_ratio,
+                r.lz4_comp_mib_s,
+                r.lz4_decomp_mib_s,
+                r.dense_ratio,
+                r.dense_comp_mib_s,
+                r.dense_decomp_mib_s,
+                r.dense_savings_vs_4k_pct,
+                if r.verified_bit_exact { "yes" } else { "NO" }
+            );
+        }
+    } else {
+        for r in rows {
+            println!(
+                "  {:<8} {:>2} KiB ({:>5} folios) | LZ4 {:>5.2}:1 ({:>5.0}/{:>5.0} MiB/s) | Dense {:>5.2}:1 ({:>5.0}/{:>5.0} MiB/s) | vs 4K: {:>+5.1}% | bit_exact={}",
+                r.profile.as_str(),
+                r.folio_kib,
+                r.folio_count,
+                r.lz4_ratio,
+                r.lz4_comp_mib_s,
+                r.lz4_decomp_mib_s,
+                r.dense_ratio,
+                r.dense_comp_mib_s,
+                r.dense_decomp_mib_s,
+                r.dense_savings_vs_4k_pct,
+                r.verified_bit_exact
+            );
+        }
+    }
+}
+
 pub fn print_learned_profiles(learner: &AdaptiveScopeLearner) {
     if learner.profiles.is_empty() {
         println!(
@@ -773,7 +855,7 @@ pub fn print_completions(shell: &str) -> Result<(), String> {
             println!(
                 r#"_ramtier_completions() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
-    local cmds="audit stream plan daemon profile learned bench bench-reclaim bench-adaptive bench-prefilter bench-store bench-algos completions watch help"
+    local cmds="audit report stream plan daemon profile learned bench bench-reclaim bench-adaptive bench-prefilter bench-store bench-folios bench-algos completions watch help"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
     fi
@@ -788,7 +870,8 @@ complete -F _ramtier_completions ramtier"#
 _ramtier() {{
     local -a commands
     commands=(
-        'audit:Inspect RAM, ZRAM, Zswap, PSI, compositor focus, and cgroup v2 scopes'
+        'audit:Inspect RAM, ZRAM, Zswap, PSI, mTHP, compositor focus, and cgroup v2 scopes'
+        'report:Generate offline dark-mode HTML memory audit & benchmark dashboard'
         'stream:Emit newline-delimited JSON snapshots'
         'plan:Preview or execute one proactive tiering tick'
         'daemon:Run continuous adaptive tiered memory daemon'
@@ -799,6 +882,7 @@ _ramtier() {{
         'bench-adaptive:Live A/B Naive vs Closed-Loop Adaptive Reclaim'
         'bench-prefilter:Benchmark 300ns/4K page entropy pre-filter'
         'bench-store:Benchmark portable pure-Rust TieredPageStore'
+        'bench-folios:Compare 4 KiB vs 16 KiB vs 64 KiB Large Folio compression'
         'bench-algos:Strict independent 4K page compressor shootout'
         'completions:Generate shell completion scripts'
         'watch:Live terminal dashboard'
@@ -812,7 +896,7 @@ compdef _ramtier ramtier"#
         "fish" => {
             println!(
                 r#"complete -c ramtier -f
-for cmd in audit stream plan daemon profile learned bench bench-reclaim bench-adaptive bench-prefilter bench-store bench-algos completions watch
+for cmd in audit report stream plan daemon profile learned bench bench-reclaim bench-adaptive bench-prefilter bench-store bench-folios bench-algos completions watch
     complete -c ramtier -n "__fish_use_subcommand" -a "$cmd"
 end"#
             );

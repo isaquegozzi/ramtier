@@ -1,6 +1,6 @@
 [package]
 name = "ramtier-ffi"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "C ABI bindings for ramtier-core (4 KiB entropy pre-filter and 4-tier compressed page store for FreeBSD / Linux C integration)"
 license = "MIT"

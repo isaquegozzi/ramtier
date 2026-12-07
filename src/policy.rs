@@ -482,6 +482,47 @@ pub fn audit_system(snap: &SystemMemorySnapshot) -> Vec<AuditFinding> {
         });
     }
 
+    if snap.vmstat.workingset_refault_file >= 131_072 {
+        let refault_mib = (snap
+            .vmstat
+            .workingset_refault_file
+            .saturating_mul(snap.page_size.max(4096))) as f64
+            / MIB as f64;
+        let low_swap_note = if snap.vm_tunables.swappiness.unwrap_or(60) <= 10 {
+            " Low vm.swappiness forces the kernel to evict executable/file cache aggressively before swapping cold anonymous pages."
+        } else {
+            ""
+        };
+        findings.push(AuditFinding {
+            id: "WORKINGSET_FILE_REFAULTS",
+            severity: Severity::Medium,
+            title: format!(
+                "High file-cache working-set refaults ({} pages / {:.0} MiB since boot)",
+                snap.vmstat.workingset_refault_file, refault_mib
+            ),
+            detail: format!(
+                "Recently evicted executable and file-backed pages are faulting back in from disk.{low_swap_note}"
+            ),
+            recommendation: "Enable proactive background anonymous reclaim (`ramtier daemon --user-only --apply`) or raise vm.swappiness when fast ZRAM is available so clean executable code stays resident.".to_string(),
+        });
+    }
+
+    if snap.thp.mthp_sizes_present > 0 && snap.thp.active_mthp_sizes.is_empty() {
+        findings.push(AuditFinding {
+            id: "MTHP_INTERMEDIATE_OFF",
+            severity: Severity::Info,
+            title: format!(
+                "Intermediate mTHP orders (16 KiB–1 MiB) are all disabled ({} orders present)",
+                snap.thp.mthp_sizes_present
+            ),
+            detail: format!(
+                "Global THP is '{}' (defrag='{}'), while all intermediate multi-size THP orders are set to 'never'. Larger contiguous folios (16–64 KiB) reduce TLB misses and can improve multi-page swap/ZRAM compression density.",
+                snap.thp.enabled, snap.thp.defrag
+            ),
+            recommendation: "Measure 4 KiB vs. 16 KiB vs. 64 KiB compression ratios on synthetic desktop heaps with `ramtier bench-folios`.".to_string(),
+        });
+    }
+
     let writable_bg = snap
         .scopes
         .iter()
@@ -917,13 +958,20 @@ mod tests {
 
     #[test]
     fn audit_flags_omarchy_gaps() {
-        let snap = sample_omarchy_snapshot();
+        let mut snap = sample_omarchy_snapshot();
+        snap.thp.enabled = "madvise".to_string();
+        snap.thp.defrag = "madvise".to_string();
+        snap.thp.mthp_sizes_present = 7;
+        snap.vmstat.workingset_refault_file = 200_000;
+        snap.vm_tunables.swappiness = Some(1);
         let findings = audit_system(&snap);
         let ids: Vec<&str> = findings.iter().map(|f| f.id).collect();
         assert!(ids.contains(&"ZRAM_DISK_LRU_INVERSION"));
         assert!(ids.contains(&"ZRAM_RECOMP_UNUSED"));
         assert!(ids.contains(&"ZRAM_INCOMPRESSIBLE_PAGES"));
         assert!(ids.contains(&"ZRAM_FRAGMENTATION"));
+        assert!(ids.contains(&"WORKINGSET_FILE_REFAULTS"));
+        assert!(ids.contains(&"MTHP_INTERMEDIATE_OFF"));
     }
 
     #[test]

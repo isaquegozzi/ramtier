@@ -26,6 +26,7 @@ pub struct SystemMemorySnapshot {
     pub vmstat: VmStatCounters,
     pub vm_tunables: VmTunables,
     pub mglru_mask: Option<u32>,
+    pub thp: ThpState,
     pub damon_available: bool,
     pub damon_reclaim_enabled: bool,
     pub loadavg_1m: f64,
@@ -175,6 +176,18 @@ pub struct VmStatCounters {
     pub zswpin: u64,
     pub zswpout: u64,
     pub zswpwb: u64,
+    pub workingset_refault_anon: u64,
+    pub workingset_refault_file: u64,
+    pub thp_swpout: u64,
+    pub thp_swpout_fallback: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThpState {
+    pub enabled: String,
+    pub defrag: String,
+    pub active_mthp_sizes: Vec<String>,
+    pub mthp_sizes_present: usize,
 }
 
 #[derive(Debug, Clone, Default)]

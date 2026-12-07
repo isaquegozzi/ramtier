@@ -12,7 +12,10 @@ use crate::platform::MemoryPlatform;
 use crate::platform::linux::{read_cgroup_usage, read_self_cgroup_memory};
 use crate::policy::{AdaptiveScopeLearner, ScopeYieldClass};
 use ramtier_core::entropy::{PageClass, fast_classify_page};
-use ramtier_core::page_store::{STORE_PAGE_SIZE, TieredPageStore};
+use ramtier_core::huffman::{huffman_compress, huffman_decompress};
+use ramtier_core::page_store::{
+    STORE_PAGE_SIZE, TieredPageStore, lz_compress_block, lz_decompress_block,
+};
 
 const PAGE_SIZE: usize = 4096;
 const MIB: usize = 1024 * 1024;
@@ -1014,6 +1017,159 @@ fn eval_page_store(
         bypass_low_gain_pages: store.stats.bypass_low_gain_pages,
         verified_bit_exact: verified,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct FolioBenchResult {
+    pub profile: BenchProfile,
+    pub folio_kib: usize,
+    pub folio_count: usize,
+    pub lz4_ratio: f64,
+    pub lz4_comp_mib_s: f64,
+    pub lz4_decomp_mib_s: f64,
+    pub dense_ratio: f64,
+    pub dense_comp_mib_s: f64,
+    pub dense_decomp_mib_s: f64,
+    pub dense_savings_vs_4k_pct: f64,
+    pub verified_bit_exact: bool,
+}
+
+/// Compare 4 KiB vs. 16 KiB vs. 64 KiB single-unit compression (Linux mTHP / Large Folio swap).
+/// Evaluates both Tier-1 LZ4 and Tier-2 LZ4+Canonical Huffman (10-bit LUT + FLAG_HUFF32)
+/// with 100% bit-exact decompression verification on identical synthetic desktop memory.
+pub fn run_folio_benchmark(
+    profile: BenchProfile,
+    size_mb: usize,
+) -> Result<Vec<FolioBenchResult>, String> {
+    let total_bytes = size_mb.clamp(4, 64) * MIB;
+    let num_4k_pages = total_bytes / PAGE_SIZE;
+    let mut buffer = vec![0u8; total_bytes];
+    let mut rng = XorShift64::new(0xF011_0500_CAFE_0008);
+    for page_idx in 0..num_4k_pages {
+        let start = page_idx * PAGE_SIZE;
+        fill_page(
+            &mut buffer[start..start + PAGE_SIZE],
+            page_idx,
+            profile,
+            &mut rng,
+        );
+    }
+
+    let mib = total_bytes as f64 / MIB as f64;
+    let mut rows = Vec::with_capacity(3);
+    let mut baseline_4k_dense_bytes: Option<usize> = None;
+
+    for folio_size in [4096usize, 16384usize, 65536usize] {
+        let count = total_bytes / folio_size;
+        let mut lz4_slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(count);
+        let mut lz4_stored_bytes = 0usize;
+
+        let t_lz4_c = Instant::now();
+        for i in 0..count {
+            let chunk = &buffer[i * folio_size..(i + 1) * folio_size];
+            let comp = lz_compress_block(chunk);
+            if comp.len() < folio_size {
+                lz4_stored_bytes += comp.len();
+                lz4_slots.push(Some(comp));
+            } else {
+                lz4_stored_bytes += folio_size;
+                lz4_slots.push(None);
+            }
+        }
+        let lz4_comp_secs = t_lz4_c.elapsed().as_secs_f64().max(1e-9);
+
+        let mut scratch = vec![0u8; folio_size];
+        let mut verified = true;
+        let t_lz4_d = Instant::now();
+        for (i, slot) in lz4_slots.iter().enumerate() {
+            let expected = &buffer[i * folio_size..(i + 1) * folio_size];
+            match slot {
+                Some(comp) => {
+                    lz_decompress_block(comp, &mut scratch)?;
+                    if scratch.as_slice() != expected {
+                        verified = false;
+                    }
+                }
+                None => {
+                    scratch.copy_from_slice(expected);
+                }
+            }
+        }
+        let lz4_decomp_secs = t_lz4_d.elapsed().as_secs_f64().max(1e-9);
+
+        enum DenseSlot {
+            Raw,
+            Lz4(Vec<u8>),
+            Dense(Vec<u8>),
+        }
+
+        let mut dense_slots: Vec<DenseSlot> = Vec::with_capacity(count);
+        let mut dense_stored_bytes = 0usize;
+        let t_huff_c = Instant::now();
+        for slot in lz4_slots {
+            match slot {
+                None => {
+                    dense_stored_bytes += folio_size;
+                    dense_slots.push(DenseSlot::Raw);
+                }
+                Some(lz4) => {
+                    let huff = huffman_compress(&lz4);
+                    if huff.len() < lz4.len() {
+                        dense_stored_bytes += huff.len();
+                        dense_slots.push(DenseSlot::Dense(huff));
+                    } else {
+                        dense_stored_bytes += lz4.len();
+                        dense_slots.push(DenseSlot::Lz4(lz4));
+                    }
+                }
+            }
+        }
+        let dense_comp_secs = lz4_comp_secs + t_huff_c.elapsed().as_secs_f64().max(1e-9);
+
+        let t_dense_d = Instant::now();
+        for (i, slot) in dense_slots.iter().enumerate() {
+            let expected = &buffer[i * folio_size..(i + 1) * folio_size];
+            match slot {
+                DenseSlot::Raw => {
+                    scratch.copy_from_slice(expected);
+                }
+                DenseSlot::Lz4(comp) => {
+                    lz_decompress_block(comp, &mut scratch)?;
+                    if scratch.as_slice() != expected {
+                        verified = false;
+                    }
+                }
+                DenseSlot::Dense(huff) => {
+                    let lz4 = huffman_decompress(huff)?;
+                    lz_decompress_block(&lz4, &mut scratch)?;
+                    if scratch.as_slice() != expected {
+                        verified = false;
+                    }
+                }
+            }
+        }
+        let dense_decomp_secs = t_dense_d.elapsed().as_secs_f64().max(1e-9);
+
+        let base_bytes = *baseline_4k_dense_bytes.get_or_insert(dense_stored_bytes);
+        let dense_savings_vs_4k_pct =
+            (1.0 - (dense_stored_bytes as f64 / base_bytes.max(1) as f64)) * 100.0;
+
+        rows.push(FolioBenchResult {
+            profile,
+            folio_kib: folio_size / 1024,
+            folio_count: count,
+            lz4_ratio: total_bytes as f64 / lz4_stored_bytes.max(1) as f64,
+            lz4_comp_mib_s: mib / lz4_comp_secs,
+            lz4_decomp_mib_s: mib / lz4_decomp_secs,
+            dense_ratio: total_bytes as f64 / dense_stored_bytes.max(1) as f64,
+            dense_comp_mib_s: mib / dense_comp_secs,
+            dense_decomp_mib_s: mib / dense_decomp_secs,
+            dense_savings_vs_4k_pct,
+            verified_bit_exact: verified,
+        });
+    }
+
+    Ok(rows)
 }
 
 fn pipe_through_tool(bin: &str, args: &[&str], input: &[u8]) -> Result<(Vec<u8>, f64), String> {

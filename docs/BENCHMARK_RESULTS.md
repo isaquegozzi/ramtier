@@ -1,6 +1,6 @@
 # Empirical Benchmark Results (Omarchy / Linux 7.3.6)
 
-All measurements below were collected **live and rootlessly** on a real Omarchy desktop using `ramtier v0.2.0` inside isolated `systemd --user` cgroup v2 scopes so host desktop sessions remained completely unaffected.
+All measurements below were collected **live and rootlessly** on a real Omarchy desktop using `ramtier` (`v0.2.0`–`v0.8.0`) inside isolated `systemd --user` cgroup v2 scopes so host desktop sessions remained completely unaffected.
 
 ## Test Hardware & OS Baseline
 
@@ -138,7 +138,7 @@ ramtier bench-prefilter --profile ai      --size-mb 64 --markdown --no-header
 
 ## Experiment 6: Portable `#![no_std]` 3-Stage `TieredPageStore` (`ramtier bench-store`)
 
-**Method:** Benchmark `ramtier-core`'s zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` 4 KiB page store (`crates/ramtier-core/`) across **3 stages**: Tier-1 raw LZ4, Tier-1 LZ4 + 300 ns entropy pre-filter, and **Tier-2 idle recompression (`LZ4 -> LZ4 + Canonical Huffman`)** across `32 MiB` (`8,192` pages per profile), verifying **bit-exact round-trip decompression of every single page**.
+**Method:** Benchmark `ramtier-core`'s zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` 4 KiB page store (`crates/ramtier-core/`) across **3 stages**: Tier-1 raw LZ4, Tier-1 LZ4 + 300 ns entropy pre-filter, and **Tier-2 idle recompression (`LZ4 -> LZ4 + Canonical Huffman` with a 10-bit stack LUT decoder introduced in `v0.8.0`)** across `32 MiB` (`8,192` pages per profile), verifying **bit-exact round-trip decompression of every single page**.
 
 ```bash
 ramtier bench-store --profile browser --size-mb 32 --markdown
@@ -148,19 +148,50 @@ ramtier bench-store --profile ai      --size-mb 32 --markdown --no-header
 
 | Profile | Mode | Pages (4K) | Ratio | Store (MiB/s) | Load (MiB/s) | Tier-2 Dense | PreFilter Bypass | Bit-Exact |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `browser` | `tier1-lz4-raw` | 8,192 | **1.81:1** | 332.1 | 1,433.1 | 0 | 0 | yes |
-| `browser` | `tier1-lz4+prefilter` | 8,192 | **1.81:1** | 317.1 | 1,439.8 | 0 | 0 | yes |
-| `browser` | **`tier2-lz4+huffman`** | 8,192 | **2.46:1 (-26.4% RAM)** | 29.9 | 72.3 | **8,192** | 0 | yes |
-| `mixed` | `tier1-lz4-raw` | 8,192 | **1.73:1** | 324.1 | 1,756.0 | 0 | 0 | yes |
-| `mixed` | `tier1-lz4+prefilter` | 8,192 | **1.73:1** | **503.3 (+55%)** | **1,776.9** | 0 | **2,048** | yes |
-| `mixed` | **`tier2-lz4+huffman`** | 8,192 | **2.05:1 (-15.6% RAM)** | 39.3 | 120.4 | **6,144** | **2,048** | yes |
-| `ai-local` | `tier1-lz4-raw` | 8,192 | **1.00:1** | 201.1 | 8,811.4 | 0 | 0 | yes |
-| `ai-local` | `tier1-lz4+prefilter` | 8,192 | **1.00:1** | **1,902.7 (9.5×)** | 7,816.6 | 0 | **8,192** | yes |
-| `ai-local` | `tier2-lz4+huffman` | 8,192 | **1.00:1** | **1,857.1 (9.2×)** | 8,045.5 | 0 | **8,192** | yes |
+| `browser` | `tier1-lz4-raw` | 8,192 | **1.81:1** | 304.5 | 1,449.8 | 0 | 0 | yes |
+| `browser` | `tier1-lz4+prefilter` | 8,192 | **1.81:1** | 304.3 | 1,517.6 | 0 | 0 | yes |
+| `browser` | **`tier2-lz4+huffman`** | 8,192 | **2.46:1 (-26.4% RAM)** | 28.9 | **223.1 (3.09× LUT)** | **8,192** | 0 | yes |
+| `mixed` | `tier1-lz4-raw` | 8,192 | **1.73:1** | 278.0 | 1,676.1 | 0 | 0 | yes |
+| `mixed` | `tier1-lz4+prefilter` | 8,192 | **1.73:1** | **443.2 (+59%)** | **1,686.7** | 0 | **2,048** | yes |
+| `mixed` | **`tier2-lz4+huffman`** | 8,192 | **2.05:1 (-15.6% RAM)** | 39.6 | **329.3 (2.73× LUT)** | **6,144** | **2,048** | yes |
+| `ai-local` | `tier1-lz4-raw` | 8,192 | **1.00:1** | 177.3 | 9,050.9 | 0 | 0 | yes |
+| `ai-local` | `tier1-lz4+prefilter` | 8,192 | **1.00:1** | **1,901.2 (10.7×)** | 8,125.3 | 0 | **8,192** | yes |
+| `ai-local` | `tier2-lz4+huffman` | 8,192 | **1.00:1** | **1,912.1 (10.8×)** | 8,913.9 | 0 | **8,192** | yes |
 
 ### Key Findings
-- Tier-1 pure safe Rust LZ4-block matches C `lz4 -1` (`1.81:1`) and live Linux 7.3 kernel `lzo-rle` (`1.79:1` / `1.74:1`) while decompressing at **1.4–1.8 GiB/s**.
-- Tier-2 background Canonical Huffman recompression shrinks every compressible page (`8,192/8,192` browser, `6,144/6,144` mixed), reclaiming an extra **-26.4% RAM on `browser`** (`1.81:1 → 2.46:1`) and **-15.6% on `mixed`** (`1.73:1 → 2.05:1`) with zero external crates and **100% bit-exact verification**.
+- Upgrading the pure-Rust Canonical Huffman decoder in `v0.8.0` from bit-by-bit tree walking to a **2 KiB stack-allocated 10-bit LUT (`[u16; 1024]`)** accelerated Tier-2 page-fault load throughput by **3.09× on `browser`** (`72.3 → 223.1 MiB/s`) and **2.73× on `mixed`** (`120.4 → 329.3 MiB/s`), with zero `unsafe` code and zero heap overhead.
+- Tier-1 pure safe Rust LZ4-block matches C `lz4 -1` (`1.81:1`) and live Linux 7.3 kernel `lzo-rle` (`1.79:1` / `1.74:1`) while decompressing at **1.45–1.69 GiB/s**.
+- Tier-2 background Canonical Huffman recompression shrinks every compressible page (`8,192/8,192` browser, `6,144/6,144` mixed), reclaiming an extra **-26.4% RAM on `browser`** (`1.81:1 → 2.46:1`) and **-15.6% on `mixed`** (`1.73:1 → 2.05:1`) with **100% bit-exact verification**.
 - Exposed to C99/FreeBSD/Linux projects via [`crates/ramtier-ffi`](../crates/ramtier-ffi/include/ramtier_core.h) (`smoke.c` verified under `cc -std=c99 -Wall -Wextra -Werror` in CI).
+
+---
+
+## Experiment 7: Large Folio Compression (`4 KiB` vs. `16 KiB` vs. `64 KiB`, `ramtier bench-folios`)
+
+**Method:** Quantify the density and throughput impact of **multi-size THP / Large Folio** single-unit compression (`4 KiB`, `16 KiB`, `64 KiB`) on identical `32 MiB` synthetic workloads using `ramtier-core`'s Tier-1 LZ4 and Tier-2 LZ4+Huffman (`10-bit LUT` + `FLAG_HUFF32`), verifying 100% bit-exact round-trips. (On our live `Linux 7.3.6-11-omarchy` baseline, all 7 intermediate mTHP orders `16 KiB–1 MiB` default to `[never]`.)
+
+```bash
+ramtier bench-folios --profile browser --size-mb 32 --markdown
+ramtier bench-folios --profile mixed   --size-mb 32 --markdown --no-header
+ramtier bench-folios --profile ai      --size-mb 32 --markdown --no-header
+```
+
+| Profile | Folio Size | Count | Tier-1 LZ4 Ratio | LZ4 Comp/Decomp (MiB/s) | Tier-2 Dense Ratio | Dense Comp/Decomp (MiB/s) | RAM Saved vs 4K | Bit-Exact |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `browser` | **4 KiB** | 8,192 | 1.81:1 | 293 / 1,423 | **2.46:1** | 29 / 223 | +0.0% | yes |
+| `browser` | **16 KiB** | 2,048 | 2.10:1 | 306 / 1,227 | **2.91:1** | 44 / 285 | **+15.6%** | yes |
+| `browser` | **64 KiB** | 512 | **2.21:1** | 383 / 1,103 | **3.03:1** | **106 / 291** | **+18.9%** | yes |
+| `mixed` | **4 KiB** | 8,192 | 1.75:1 | 276 / 1,656 | **2.08:1** | 24 / 339 | +0.0% | yes |
+| `mixed` | **16 KiB** | 2,048 | 1.83:1 | 314 / 1,616 | **1.99:1** | 45 / 300 | **-4.7%** | yes |
+| `mixed` | **64 KiB** | 512 | 1.87:1 | 430 / 1,588 | **2.05:1** | 118 / 311 | **-1.3%** | yes |
+| `ai-local` | **4 KiB** | 8,192 | 1.03:1 | 183 / 6,153 | **1.03:1** | 15 / 5,569 | +0.0% | yes |
+| `ai-local` | **16 KiB** | 2,048 | 1.03:1 | 262 / 6,242 | **1.03:1** | 47 / 6,361 | +0.0% | yes |
+| `ai-local` | **64 KiB** | 512 | 1.03:1 | 402 / 6,523 | **1.03:1** | 101 / 6,228 | +0.0% | yes |
+
+### Key Findings for `linux-mm` Large-Folio Swap & ZRAM Design
+1. **Homogeneous heaps (`browser`) win decisively with Large Folios:** Scaling from `4 KiB` → `64 KiB` lifts Tier-1 LZ4 from `1.81:1` to **`2.21:1`** and Tier-2 Dense from `2.46:1` to **`3.03:1`** (**+18.9% additional RAM saved**, surpassing 4 KiB `zstd -1`'s `2.97:1` in pure `#![no_std]` Rust!) while accelerating Tier-2 encoding **3.7×** (`29 → 106 MiB/s`) by amortizing Huffman table construction and headers 16×.
+2. **Heterogeneous folios (`mixed`) expose a critical entropy-coding trap:** When a `16 KiB` or `64 KiB` folio spans both compressible DOM/code pages and an incompressible high-entropy page, Tier-1 LZ4 still gains (`1.75:1 → 1.87:1`), **but monolithic Tier-2 entropy coding regresses (`2.08:1 → 1.99:1`, -4.7% at 16 KiB)** because random sub-pages flatten the shared symbol histogram and defeat per-4K bypass.
+3. **Architectural takeaway:** Large-folio ZRAM/Zswap compression should pair **sub-page entropy pre-filtering** with **entropy-homogeneous folio grouping** (splitting or bypassing mixed folios that contain high-entropy 4 KiB sub-pages).
+
 
 
