@@ -12,6 +12,7 @@ use crate::platform::MemoryPlatform;
 use crate::platform::linux::{read_cgroup_usage, read_self_cgroup_memory};
 use crate::policy::{AdaptiveScopeLearner, ScopeYieldClass};
 use ramtier_core::entropy::{PageClass, fast_classify_page};
+use ramtier_core::folio::{CompressedFolio, FolioTier, compress_folio_gated};
 use ramtier_core::huffman::{huffman_compress, huffman_decompress};
 use ramtier_core::page_store::{
     STORE_PAGE_SIZE, TieredPageStore, lz_compress_block, lz_decompress_block,
@@ -1023,7 +1024,9 @@ fn eval_page_store(
 pub struct FolioBenchResult {
     pub profile: BenchProfile,
     pub folio_kib: usize,
+    pub strategy: String,
     pub folio_count: usize,
+    pub bypassed_4k_pages: usize,
     pub lz4_ratio: f64,
     pub lz4_comp_mib_s: f64,
     pub lz4_decomp_mib_s: f64,
@@ -1034,7 +1037,7 @@ pub struct FolioBenchResult {
     pub verified_bit_exact: bool,
 }
 
-/// Compare 4 KiB vs. 16 KiB vs. 64 KiB single-unit compression (Linux mTHP / Large Folio swap).
+/// Compare 4 KiB baseline vs. 16 KiB & 64 KiB Monolithic vs. Sub-Page Entropy-Gated Large Folios.
 /// Evaluates both Tier-1 LZ4 and Tier-2 LZ4+Canonical Huffman (10-bit LUT + FLAG_HUFF32)
 /// with 100% bit-exact decompression verification on identical synthetic desktop memory.
 pub fn run_folio_benchmark(
@@ -1056,7 +1059,7 @@ pub fn run_folio_benchmark(
     }
 
     let mib = total_bytes as f64 / MIB as f64;
-    let mut rows = Vec::with_capacity(3);
+    let mut rows = Vec::with_capacity(5);
     let mut baseline_4k_dense_bytes: Option<usize> = None;
 
     for folio_size in [4096usize, 16384usize, 65536usize] {
@@ -1157,7 +1160,13 @@ pub fn run_folio_benchmark(
         rows.push(FolioBenchResult {
             profile,
             folio_kib: folio_size / 1024,
+            strategy: if folio_size == 4096 {
+                "baseline-4k".to_string()
+            } else {
+                "monolithic".to_string()
+            },
             folio_count: count,
+            bypassed_4k_pages: 0,
             lz4_ratio: total_bytes as f64 / lz4_stored_bytes.max(1) as f64,
             lz4_comp_mib_s: mib / lz4_comp_secs,
             lz4_decomp_mib_s: mib / lz4_decomp_secs,
@@ -1167,6 +1176,71 @@ pub fn run_folio_benchmark(
             dense_savings_vs_4k_pct,
             verified_bit_exact: verified,
         });
+
+        // For Large Folios (16 KiB, 64 KiB), also evaluate Sub-Page Entropy-Gated compression.
+        if folio_size > 4096 {
+            let mut gated_folios: Vec<CompressedFolio> = Vec::with_capacity(count);
+            let mut g_lz4_stored = 0usize;
+            let mut bypassed_4k = 0usize;
+
+            let t_g_lz4_c = Instant::now();
+            for i in 0..count {
+                let chunk = &buffer[i * folio_size..(i + 1) * folio_size];
+                let cf = compress_folio_gated(chunk, FolioTier::Tier1Lz4)?;
+                g_lz4_stored += cf.stored_bytes();
+                bypassed_4k += cf.bypass_subpage_count();
+                gated_folios.push(cf);
+            }
+            let g_lz4_comp_secs = t_g_lz4_c.elapsed().as_secs_f64().max(1e-9);
+
+            let mut g_verified = true;
+            let t_g_lz4_d = Instant::now();
+            for (i, cf) in gated_folios.iter().enumerate() {
+                let expected = &buffer[i * folio_size..(i + 1) * folio_size];
+                cf.decompress(&mut scratch)?;
+                if scratch.as_slice() != expected {
+                    g_verified = false;
+                }
+            }
+            let g_lz4_decomp_secs = t_g_lz4_d.elapsed().as_secs_f64().max(1e-9);
+
+            let mut g_dense_stored = 0usize;
+            let t_g_up = Instant::now();
+            for cf in &mut gated_folios {
+                let _ = cf.upgrade_to_dense();
+                g_dense_stored += cf.stored_bytes();
+            }
+            let g_dense_comp_secs = g_lz4_comp_secs + t_g_up.elapsed().as_secs_f64().max(1e-9);
+
+            let t_g_dense_d = Instant::now();
+            for (i, cf) in gated_folios.iter().enumerate() {
+                let expected = &buffer[i * folio_size..(i + 1) * folio_size];
+                cf.decompress(&mut scratch)?;
+                if scratch.as_slice() != expected {
+                    g_verified = false;
+                }
+            }
+            let g_dense_decomp_secs = t_g_dense_d.elapsed().as_secs_f64().max(1e-9);
+
+            let g_savings_vs_4k_pct =
+                (1.0 - (g_dense_stored as f64 / base_bytes.max(1) as f64)) * 100.0;
+
+            rows.push(FolioBenchResult {
+                profile,
+                folio_kib: folio_size / 1024,
+                strategy: "entropy-gated".to_string(),
+                folio_count: count,
+                bypassed_4k_pages: bypassed_4k,
+                lz4_ratio: total_bytes as f64 / g_lz4_stored.max(1) as f64,
+                lz4_comp_mib_s: mib / g_lz4_comp_secs,
+                lz4_decomp_mib_s: mib / g_lz4_decomp_secs,
+                dense_ratio: total_bytes as f64 / g_dense_stored.max(1) as f64,
+                dense_comp_mib_s: mib / g_dense_comp_secs,
+                dense_decomp_mib_s: mib / g_dense_decomp_secs,
+                dense_savings_vs_4k_pct: g_savings_vs_4k_pct,
+                verified_bit_exact: g_verified,
+            });
+        }
     }
 
     Ok(rows)

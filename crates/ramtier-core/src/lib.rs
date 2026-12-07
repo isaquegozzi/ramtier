@@ -17,3 +17,6 @@ pub mod huffman;
 
 #[cfg(feature = "alloc")]
 pub mod page_store;
+
+#[cfg(feature = "alloc")]
+pub mod folio;

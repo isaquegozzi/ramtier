@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "ramtier"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 description = "Proactive tiered memory compression, cgroup reclaim, and benchmarking toolkit for Linux desktops (built with Omarchy in mind)"
 license = "MIT"

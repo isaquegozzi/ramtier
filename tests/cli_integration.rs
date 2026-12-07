@@ -10,7 +10,7 @@ fn cli_help_shows_version_and_commands() {
     let out = ramtier_bin().arg("--help").output().expect("run --help");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("ramtier v0.8.0"));
+    assert!(stdout.contains("ramtier v0.9.0"));
     assert!(stdout.contains("bench-folios"));
     assert!(stdout.contains("bench-store"));
     assert!(stdout.contains("report"));
@@ -83,6 +83,7 @@ fn cli_fast_benchmarks_are_bit_exact() {
     assert!(folios_out.contains("4 KiB"));
     assert!(folios_out.contains("16 KiB"));
     assert!(folios_out.contains("64 KiB"));
+    assert!(folios_out.contains("entropy-gated"));
     assert!(folios_out.contains("bit_exact=true"));
 }
 
@@ -97,7 +98,8 @@ fn cli_report_writes_self_contained_html() {
     let html = fs::read_to_string(&tmp).expect("read generated report");
     let _ = fs::remove_file(&tmp);
     assert!(html.starts_with("<!DOCTYPE html>"));
-    assert!(html.contains("ramtier v0.8.0"));
+    assert!(html.contains("ramtier v0.9.0"));
+    assert!(html.contains("Large Folios: Monolithic vs. Entropy-Gated"));
     assert!(html.contains("THP:"));
     assert!(html.contains("refaults"));
 }

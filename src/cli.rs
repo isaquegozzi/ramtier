@@ -781,16 +781,17 @@ pub fn print_folio_bench(rows: &[FolioBenchResult], as_markdown: bool, no_header
     if as_markdown {
         if !no_header {
             println!(
-                "| Profile | Folio Size | Count | Tier-1 LZ4 Ratio | LZ4 Comp/Decomp (MiB/s) | Tier-2 Dense Ratio | Dense Comp/Decomp (MiB/s) | RAM Saved vs 4K | Bit-Exact |"
+                "| Profile | Folio | Strategy | Bypassed 4K | Tier-1 LZ4 Ratio | LZ4 Comp/Decomp (MiB/s) | Tier-2 Dense Ratio | Dense Comp/Decomp (MiB/s) | RAM Saved vs 4K | Bit-Exact |"
             );
-            println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+            println!("| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
         }
         for r in rows {
             println!(
-                "| `{}` | **{} KiB** | {} | {:.2}:1 | {:.0} / {:.0} | **{:.2}:1** | {:.0} / {:.0} | {:+.1}% | {} |",
+                "| `{}` | **{} KiB** | `{}` | {} | {:.2}:1 | {:.0} / {:.0} | **{:.2}:1** | {:.0} / {:.0} | {:+.1}% | {} |",
                 r.profile.as_str(),
                 r.folio_kib,
-                r.folio_count,
+                r.strategy,
+                r.bypassed_4k_pages,
                 r.lz4_ratio,
                 r.lz4_comp_mib_s,
                 r.lz4_decomp_mib_s,
@@ -804,10 +805,12 @@ pub fn print_folio_bench(rows: &[FolioBenchResult], as_markdown: bool, no_header
     } else {
         for r in rows {
             println!(
-                "  {:<8} {:>2} KiB ({:>5} folios) | LZ4 {:>5.2}:1 ({:>5.0}/{:>5.0} MiB/s) | Dense {:>5.2}:1 ({:>5.0}/{:>5.0} MiB/s) | vs 4K: {:>+5.1}% | bit_exact={}",
+                "  {:<8} {:>2} KiB {:<13} ({:>5} folios, bypass4k={:>4}) | LZ4 {:>5.2}:1 ({:>5.0}/{:>5.0} MiB/s) | Dense {:>5.2}:1 ({:>5.0}/{:>5.0} MiB/s) | vs 4K: {:>+5.1}% | bit_exact={}",
                 r.profile.as_str(),
                 r.folio_kib,
+                r.strategy,
                 r.folio_count,
+                r.bypassed_4k_pages,
                 r.lz4_ratio,
                 r.lz4_comp_mib_s,
                 r.lz4_decomp_mib_s,

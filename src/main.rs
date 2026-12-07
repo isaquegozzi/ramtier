@@ -30,8 +30,7 @@ use config::{
     default_learned_state_path, load_policy_config, load_policy_config_from, sample_config_text,
 };
 use model::TierAction;
-use platform::MemoryPlatform;
-use platform::linux::LinuxPlatform;
+use platform::{host_daemon_platform, host_platform};
 use policy::{
     AdaptiveScopeLearner, PolicyConfig, PolicyState, audit_system, generate_profile_text,
     plan_actions,
@@ -58,7 +57,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "audit" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let as_json = args.iter().any(|a| a == "--json");
             let snap = platform.snapshot()?;
             let findings = audit_system(&snap);
@@ -72,7 +71,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "stream" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let mut interval_secs = 3u64;
             let mut i = 1;
             while i < args.len() {
@@ -121,7 +120,7 @@ fn run() -> Result<(), String> {
             print_completions(shell)
         }
         "report" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let mut out_path = PathBuf::from("ramtier-report.html");
             let mut i = 1;
             while i < args.len() {
@@ -140,7 +139,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "plan" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let (cfg, dry_run, _) = parse_policy_flags(&args[1..])?;
             let snap = platform.snapshot()?;
             let mut state = PolicyState {
@@ -155,7 +154,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "daemon" => {
-            let platform = LinuxPlatform::with_hyprland_events();
+            let platform = host_daemon_platform();
             let (cfg, dry_run, interval_secs) = parse_policy_flags(&args[1..])?;
             let state_path = default_learned_state_path();
             let mut state = PolicyState {
@@ -166,7 +165,7 @@ fn run() -> Result<(), String> {
                 ..Default::default()
             };
             eprintln!(
-                "ramtier v0.8.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
+                "ramtier v0.9.0 daemon starting (mode={}, user_only={}, interval={}s, mem_trigger={:.0}%, min_idle={}s, learned={})",
                 if dry_run { "dry-run" } else { "apply" },
                 cfg.user_only,
                 interval_secs,
@@ -234,7 +233,7 @@ fn run() -> Result<(), String> {
             }
         }
         "profile" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let mut mode = "auto".to_string();
             let mut i = 1;
             while i < args.len() {
@@ -254,7 +253,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "bench" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let mut profile = BenchProfile::Mixed;
             let mut size_mb = 256usize;
             let mut rounds = 3usize;
@@ -329,7 +328,7 @@ fn run() -> Result<(), String> {
                 return chamber_res;
             }
 
-            let res = run_benchmark(&platform, &cfg)?;
+            let res = run_benchmark(platform.as_ref(), &cfg)?;
             if as_json {
                 print_bench_json(&res);
             } else if as_markdown {
@@ -340,7 +339,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "bench-reclaim" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let mut profile = BenchProfile::Browser;
             let mut size_mb = 256usize;
             let mut reclaim_mb = 200usize;
@@ -372,7 +371,7 @@ fn run() -> Result<(), String> {
                 i += 1;
             }
 
-            let res = run_reclaim_benchmark(&platform, profile, size_mb, reclaim_mb)?;
+            let res = run_reclaim_benchmark(platform.as_ref(), profile, size_mb, reclaim_mb)?;
             if as_markdown {
                 print_reclaim_bench_markdown(&res, no_header);
             } else {
@@ -411,7 +410,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "bench-adaptive" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let mut size_mb_each = 192usize;
             let mut as_markdown = false;
             let mut i = 1;
@@ -427,7 +426,7 @@ fn run() -> Result<(), String> {
                 }
                 i += 1;
             }
-            let (naive, adaptive) = run_adaptive_benchmark(&platform, size_mb_each)?;
+            let (naive, adaptive) = run_adaptive_benchmark(platform.as_ref(), size_mb_each)?;
             print_adaptive_bench(&naive, &adaptive, as_markdown);
             Ok(())
         }
@@ -538,7 +537,7 @@ fn run() -> Result<(), String> {
             run_hold_mem_worker(profile, size_mb)
         }
         "watch" => {
-            let platform = LinuxPlatform::new();
+            let platform = host_platform();
             let mut interval_secs = 2u64;
             let mut i = 1;
             while i < args.len() {
@@ -616,7 +615,7 @@ fn parse_policy_flags(args: &[String]) -> Result<(PolicyConfig, bool, u64), Stri
 
 fn print_usage() {
     println!(
-        "ramtier v0.8.0 — Proactive tiered RAM compression & desktop memory toolkit
+        "ramtier v0.9.0 — Proactive tiered RAM compression & desktop memory toolkit
 
 USAGE:
   ramtier audit [--json]
@@ -656,7 +655,7 @@ USAGE:
       Benchmark the portable pure-Rust TieredPageStore (Redox OS / FreeBSD prototype) with bit-exact verification.
 
   ramtier bench-folios [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
-      Compare 4 KiB vs. 16 KiB vs. 64 KiB Large Folio single-unit compression (LZ4 & 10-bit LUT LZ4+Huffman).
+      Compare 4 KiB vs. 16/64 KiB Monolithic vs. Entropy-Gated Large Folio compression (LZ4 & 10-bit LUT Huffman).
 
   ramtier bench-algos [--profile mixed|browser|ai] [--size-mb N] [--markdown [--no-header]]
       Compare installed compressors (lzop, lz4, zstd -1/-3/-6) with strict independent 4 KiB page ratios.

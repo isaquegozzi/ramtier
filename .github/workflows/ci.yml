@@ -14,10 +14,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: x86_64-unknown-none, x86_64-unknown-freebsd
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Check pure no_std / no_alloc core crate
-        run: cargo check -p ramtier-core --no-default-features
+      - name: Check pure no_std / no_alloc core crate (host + bare-metal)
+        run: |
+          cargo check -p ramtier-core --no-default-features
+          cargo check -p ramtier-core --no-default-features --target x86_64-unknown-none
+      - name: Cross-check native FreeBSD backend
+        run: cargo check --workspace --target x86_64-unknown-freebsd
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit tests (workspace including ramtier-redox)

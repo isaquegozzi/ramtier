@@ -1,4 +1,4 @@
-.TH RAMTIER 1 "2026-12-07" "ramtier 0.8.0" "User Commands"
+.TH RAMTIER 1 "2026-12-07" "ramtier 0.9.0" "User Commands"
 .SH NAME
 ramtier \- proactive tiered RAM compression, closed-loop cgroup v2 reclaim, and memory benchmark toolkit
 .SH SYNOPSIS
@@ -56,7 +56,7 @@ Benchmark the 256-probe strided 4 KiB page entropy pre-filter (\fIramtier-core\f
 Benchmark the portable \fI#![no_std]\fR 3-stage \fITieredPageStore\fR (LZ4 + 10-bit LUT Canonical Huffman).
 .TP
 .B bench-folios [\-\-profile mixed|browser|ai] [\-\-size-mb N]
-Compare 4 KiB vs. 16 KiB vs. 64 KiB Large Folio single-unit compression density and throughput.
+Compare 4 KiB baseline vs. 16/64 KiB Monolithic vs. Sub-Page Entropy-Gated Large Folio compression.
 .TP
 .B bench-algos [\-\-profile mixed|browser|ai] [\-\-size-mb N]
 Strict independent 4 KiB page compression shootout across installed compressors (\fIlzop\fR, \fIlz4\fR, \fIzstd\fR).

@@ -1,6 +1,6 @@
 [package]
 name = "ramtier-core"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 description = "Zero-dependency #![no_std] 4 KiB page entropy pre-filter, LZ4+Huffman 2-stage codec, and 4-tier compressed page store (portable to Linux, FreeBSD, and Redox OS)"
 license = "MIT"

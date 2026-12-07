@@ -116,7 +116,7 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
 <div class="wrap">
   <header>
     <div>
-      <h1>ramtier v0.8.0 — Tiered Memory Audit &amp; Benchmarks</h1>
+      <h1>ramtier v0.9.0 — Tiered Memory Audit &amp; Benchmarks</h1>
       <div class="meta">{} {} · {} CPUs · Compositor: {} · MGLRU: {} · DAMON: {} · THP: {}</div>
     </div>
     <div class="meta">github.com/isaquegozzi/ramtier</div>
@@ -185,6 +185,26 @@ pub fn render_html_report(snap: &SystemMemorySnapshot, findings: &[AuditFinding]
         <text x="0" y="116" fill="#95a0b8" font-size="11">huge_pages (Adaptive)</text>
         <rect x="135" y="104" width="53" height="16" rx="4" fill="#7aa2f7"/>
         <text x="196" y="116" fill="#7aa2f7" font-size="11" font-weight="700">+8,189 (-75%)</text>
+      </svg>
+    </div>
+    <div class="card">
+      <div class="k">Large Folios: Monolithic vs. Entropy-Gated (64 KiB Dense)</div>
+      <svg viewBox="0 0 420 145" role="img" aria-label="Large Folio Compression Chart">
+        <text x="0" y="24" fill="#95a0b8" font-size="11">Browser 4K baseline</text>
+        <rect x="145" y="12" width="160" height="16" rx="4" fill="#565f89"/>
+        <text x="313" y="24" fill="#e4e8f4" font-size="11">2.46:1</text>
+
+        <text x="0" y="52" fill="#95a0b8" font-size="11">Browser 64K gated</text>
+        <rect x="145" y="40" width="197" height="16" rx="4" fill="#9ece6a"/>
+        <text x="350" y="52" fill="#9ece6a" font-size="11" font-weight="700">3.03:1 (+18.8%)</text>
+
+        <text x="0" y="88" fill="#95a0b8" font-size="11">Mixed 64K monolithic</text>
+        <rect x="145" y="76" width="133" height="16" rx="4" fill="#f7768e"/>
+        <text x="286" y="88" fill="#f7768e" font-size="11">2.05:1 (-1.3%)</text>
+
+        <text x="0" y="116" fill="#95a0b8" font-size="11">Mixed 64K gated</text>
+        <rect x="145" y="104" width="142" height="16" rx="4" fill="#7aa2f7"/>
+        <text x="295" y="116" fill="#7aa2f7" font-size="11" font-weight="700">2.18:1 (+4.6%)</text>
       </svg>
     </div>
   </div>
